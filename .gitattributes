@@ -1,0 +1,3 @@
+# Keep the OpenAPI source and its generated digest consistent across checkouts.
+/api/openapi/v1.yaml text eol=lf
+/platform/internal/contract/routes_gen.go text eol=lf

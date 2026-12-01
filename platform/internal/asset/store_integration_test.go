@@ -2,6 +2,7 @@ package asset
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 )
@@ -56,5 +57,22 @@ func TestPostgresLifecycle(t *testing.T) {
 	versions, err := store.ListVersions(t.Context(), "responsible-department", created.ID)
 	if err != nil || len(versions) != 4 {
 		t.Fatalf("versions=%d err=%v", len(versions), err)
+	}
+	scopedVersions, err := store.ListAuthorizedVersions(t.Context(), "responsible-department", created.ID, ListFilter{OwnerID: "owner-1"})
+	if err != nil || len(scopedVersions) != 4 {
+		t.Fatalf("scopedVersions=%d err=%v", len(scopedVersions), err)
+	}
+	if _, err := store.ListAuthorizedVersions(t.Context(), "responsible-department", created.ID, ListFilter{OwnerID: "other-owner"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("out-of-scope ListAuthorizedVersions = %v, want ErrNotFound", err)
+	}
+	if _, err := store.UpdateAuthorized(t.Context(), "responsible-department", created.ID, 4, "owner-1", ListFilter{OwnerID: "other-owner"}, map[string]any{"department_code": "NO"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("out-of-scope UpdateAuthorized = %v, want ErrNotFound", err)
+	}
+	if _, err := store.UpdateAuthorized(t.Context(), "responsible-department", created.ID, 3, "owner-1", ListFilter{OwnerID: "owner-1"}, map[string]any{"department_code": "NO"}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale UpdateAuthorized = %v, want ErrConflict", err)
+	}
+	authorizedUpdated, err := store.UpdateAuthorized(t.Context(), "responsible-department", created.ID, 4, "owner-1", ListFilter{OwnerID: "owner-1"}, map[string]any{"department_code": "OK"})
+	if err != nil || authorizedUpdated.Version != 5 || authorizedUpdated.Fields["department_code"] != "OK" {
+		t.Fatalf("authorizedUpdated=%+v err=%v", authorizedUpdated, err)
 	}
 }

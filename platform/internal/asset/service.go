@@ -20,6 +20,14 @@ type Repository interface {
 	Close()
 }
 
+type scopedVersionRepository interface {
+	ListAuthorizedVersions(context.Context, string, string, ListFilter) ([]Version, error)
+}
+
+type scopedUpdateRepository interface {
+	UpdateAuthorized(context.Context, string, string, int64, string, ListFilter, map[string]any) (Record, error)
+}
+
 type Service struct {
 	store      Repository
 	authorizer Authorizer
@@ -115,18 +123,23 @@ func (s *Service) Update(
 	if err != nil {
 		return Record{}, err
 	}
-	current, err := s.store.Get(ctx, assetType, id, false)
-	if err != nil {
-		return Record{}, err
+	var record Record
+	if scoped, ok := s.store.(scopedUpdateRepository); ok {
+		record, err = scoped.UpdateAuthorized(ctx, assetType, id, version, auth.Principal.UserID, scopeFilterForAuth(auth), patch)
+	} else {
+		current, getErr := s.store.Get(ctx, assetType, id, false)
+		if getErr != nil {
+			return Record{}, getErr
+		}
+		if !canAccess(current, auth) {
+			return Record{}, ErrNotFound
+		}
+		fields, valErr := ValidateUpdate(assetType, current.Fields, patch)
+		if valErr != nil {
+			return Record{}, valErr
+		}
+		record, err = s.store.Update(ctx, assetType, id, version, auth.Principal.UserID, fields)
 	}
-	if !canAccess(current, auth) {
-		return Record{}, ErrNotFound
-	}
-	fields, err := ValidateUpdate(assetType, current.Fields, patch)
-	if err != nil {
-		return Record{}, err
-	}
-	record, err := s.store.Update(ctx, assetType, id, version, auth.Principal.UserID, fields)
 	if err != nil {
 		return Record{}, err
 	}
@@ -167,6 +180,11 @@ func (s *Service) Versions(
 	if err != nil {
 		return nil, err
 	}
+	if scoped, ok := s.store.(scopedVersionRepository); ok {
+		filter := scopeFilterForAuth(auth)
+		filter.IncludeDeleted = true
+		return scoped.ListAuthorizedVersions(ctx, assetType, id, filter)
+	}
 	record, err := s.store.Get(ctx, assetType, id, true)
 	if err != nil {
 		return nil, err
@@ -177,15 +195,38 @@ func (s *Service) Versions(
 	return s.store.ListVersions(ctx, assetType, id)
 }
 
-func applyDataScope(filter *ListFilter, authorization iam.AuthorizationContext) {
+func scopeFilterForAuth(authorization iam.AuthorizationContext) ListFilter {
+	filter := ListFilter{dataScope: authorization.Principal.DataScope}
 	switch authorization.Principal.DataScope {
 	case iam.ScopeGlobal:
 		filter.Global = true
 	case iam.ScopeOwn:
 		filter.OwnerID = authorization.Principal.UserID
-	default:
+	case iam.ScopeDepartment, iam.ScopeDescendants:
 		filter.DepartmentIDs = append([]string(nil), authorization.DepartmentIDs...)
 	}
+	return filter
+}
+
+func matchesScope(record Record, filter ListFilter) bool {
+	if filter.Global {
+		return true
+	}
+	if filter.OwnerID != "" {
+		return record.OwnerID == filter.OwnerID
+	}
+	if len(filter.DepartmentIDs) > 0 {
+		return contains(filter.DepartmentIDs, record.DepartmentID)
+	}
+	return false
+}
+
+func applyDataScope(filter *ListFilter, authorization iam.AuthorizationContext) {
+	scoped := scopeFilterForAuth(authorization)
+	filter.dataScope = scoped.dataScope
+	filter.Global = scoped.Global
+	filter.OwnerID = scoped.OwnerID
+	filter.DepartmentIDs = scoped.DepartmentIDs
 	if filter.IncludeDeleted && !authorization.Principal.HasRole(iam.RoleAdmin) {
 		filter.IncludeDeleted = false
 	}

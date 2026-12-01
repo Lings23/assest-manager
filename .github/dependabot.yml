@@ -18,6 +18,9 @@ updates:
     directory: /apps/web
     patterns: ["*"]
     multi-ecosystem-group: monthly-dependencies
+    ignore:
+      - dependency-name: "typescript"
+        versions: [">= 7.0.0"]
   - package-ecosystem: docker
     directory: /platform
     patterns: ["*"]

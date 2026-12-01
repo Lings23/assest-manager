@@ -1,17 +1,19 @@
 package taskcenter
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/jackc/pgx/v5"
 	"math"
 	"reflect"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func (s *Store) ClaimTask(ctx context.Context, id string, version int64, workerID string, lease time.Duration) (Execution, error) {
@@ -268,6 +270,16 @@ func (s *Store) TerminateExhausted(ctx context.Context, consumer, eventID, id st
 	}
 	return tx.Commit(ctx)
 }
+func (s *Store) ImportRegistration(ctx context.Context, e Execution) (int, bool, error) {
+	var total int
+	var registered bool
+	err := s.pool.QueryRow(ctx, `SELECT import_total_rows,import_rows_registered FROM task_report.tasks WHERE `+executionPredicate, execArgs(e)...).Scan(&total, &registered)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = ErrLeaseLost
+	}
+	return total, registered, err
+}
+
 func (s *Store) RecordImportRows(ctx context.Context, e Execution, rows []map[string]any) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -291,15 +303,52 @@ func (s *Store) RecordImportRows(ctx context.Context, e Execution, rows []map[st
 	if _, err = tx.CopyFrom(ctx, pgx.Identifier{"import_rows_stage"}, []string{"task_id", "row_number", "row_key", "payload"}, pgx.CopyFromRows(values)); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(ctx, `INSERT INTO task_report.import_rows(task_id,row_number,row_key,payload) SELECT task_id,row_number,row_key,payload FROM import_rows_stage ON CONFLICT(task_id,row_number) DO NOTHING`); err != nil {
+	inserted, err := tx.Exec(ctx, `INSERT INTO task_report.import_rows(task_id,row_number,row_key,payload) SELECT task_id,row_number,row_key,payload FROM import_rows_stage ON CONFLICT(task_id,row_number) DO NOTHING`)
+	if err != nil {
 		return err
 	}
-	if err = guardExecution(ctx, tx, e, 1); err != nil {
+	var committed int
+	// Reconcile existing progress once at registration, including rows marked by an older worker.
+	if inserted.RowsAffected() < int64(len(rows)) {
+		committed, err = countCommittedImportRows(ctx, tx, e.ID)
+		if err != nil {
+			return err
+		}
+	}
+	tag, err := tx.Exec(ctx, `UPDATE task_report.tasks SET import_total_rows=$5,import_committed_rows=$6,import_rows_registered=true,
+ progress=GREATEST(progress,1),updated_at=clock_timestamp() WHERE `+executionPredicate, append(execArgs(e), len(rows), committed)...)
+	if err != nil {
 		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrLeaseLost
 	}
 	return tx.Commit(ctx)
 }
-func (s *Store) MarkRowsCommitted(ctx context.Context, e Execution, fromRow, toRow int) error {
+func (s *Store) PendingImportRows(ctx context.Context, e Execution, afterRow, limit int) ([]importTaskRow, error) {
+	rows, err := s.pool.Query(ctx, `SELECT row_number,row_key,payload FROM task_report.import_rows
+ WHERE task_id=$1 AND row_number>$5 AND committed_at IS NULL
+ AND EXISTS (SELECT 1 FROM task_report.tasks WHERE `+executionPredicate+`)
+ ORDER BY row_number LIMIT $6`, append(execArgs(e), afterRow, limit)...)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (importTaskRow, error) {
+		var entry importTaskRow
+		var payload []byte
+		if err := row.Scan(&entry.Number, &entry.Key, &payload); err != nil {
+			return importTaskRow{}, err
+		}
+		decoder := json.NewDecoder(bytes.NewReader(payload))
+		decoder.UseNumber()
+		if err := decoder.Decode(&entry.Fields); err != nil {
+			return importTaskRow{}, err
+		}
+		return entry, nil
+	})
+}
+
+func (s *Store) MarkRowsCommitted(ctx context.Context, e Execution, rowNumbers []int) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -308,16 +357,19 @@ func (s *Store) MarkRowsCommitted(ctx context.Context, e Execution, fromRow, toR
 	if _, err = lockExecution(ctx, tx, e); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(ctx, `UPDATE task_report.import_rows SET committed_at=COALESCE(committed_at,clock_timestamp()),error='' WHERE task_id=$1 AND row_number BETWEEN $2 AND $3`, e.ID, fromRow, toRow); err != nil {
-		return err
-	}
-	var progress int
-	err = tx.QueryRow(ctx, `SELECT COALESCE(LEAST(99,100*count(committed_at)/NULLIF(count(*),0)),1)::int FROM task_report.import_rows WHERE task_id=$1`, e.ID).Scan(&progress)
+	marked, err := tx.Exec(ctx, `UPDATE task_report.import_rows SET committed_at=clock_timestamp(),error=''
+ WHERE task_id=$1 AND row_number=ANY($2::integer[]) AND committed_at IS NULL`, e.ID, rowNumbers)
 	if err != nil {
 		return err
 	}
-	if err = guardExecution(ctx, tx, e, progress); err != nil {
+	tag, err := tx.Exec(ctx, `UPDATE task_report.tasks SET import_committed_rows=import_committed_rows+$5,
+ progress=GREATEST(progress,LEAST(99,COALESCE(100*(import_committed_rows+$5)/NULLIF(import_total_rows,0),1))),
+ updated_at=clock_timestamp() WHERE `+executionPredicate, append(execArgs(e), marked.RowsAffected())...)
+	if err != nil {
 		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrLeaseLost
 	}
 	return tx.Commit(ctx)
 }
@@ -330,12 +382,16 @@ func (s *Store) CommittedRows(ctx context.Context, e Execution) (int, error) {
 	if _, err = lockExecution(ctx, tx, e); err != nil {
 		return 0, err
 	}
-	var count int
-	err = tx.QueryRow(ctx, `SELECT count(*) FROM task_report.import_rows WHERE task_id=$1 AND committed_at IS NOT NULL`, e.ID).Scan(&count)
+	count, err := countCommittedImportRows(ctx, tx, e.ID)
 	if err != nil {
 		return 0, err
 	}
 	return count, tx.Commit(ctx)
+}
+func countCommittedImportRows(ctx context.Context, tx pgx.Tx, taskID string) (int, error) {
+	var count int
+	err := tx.QueryRow(ctx, `SELECT count(*) FROM task_report.import_rows WHERE task_id=$1 AND committed_at IS NOT NULL`, taskID).Scan(&count)
+	return count, err
 }
 func quarantineText(value string, limit int) string {
 	value = strings.ReplaceAll(strings.ToValidUTF8(value, "�"), "\x00", "�")

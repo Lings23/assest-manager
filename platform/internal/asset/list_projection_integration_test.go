@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"asset-platform/internal/assetschema"
+	"asset-platform/internal/iam"
 )
 
 // Compare the complete records and ordering with the pre-optimization SQL on a
@@ -25,7 +26,12 @@ func TestPostgresListProjectionParity(t *testing.T) {
 	if err = s.pool.QueryRow(t.Context(), `SELECT owner_id,department_id FROM asset.responsible_department_assets WHERE deleted_at IS NULL AND department_id IS NOT NULL ORDER BY id LIMIT 1`).Scan(&owner, &dept); err != nil {
 		t.Fatal(err)
 	}
-	scopes := map[string]ListFilter{"global": {Global: true}, "own": {OwnerID: owner}, "department": {DepartmentIDs: []string{dept}}, "descendants": {DepartmentIDs: diagnosticDescendants(t, s.pool, dept)}}
+	scopes := map[string]ListFilter{
+		"global":      {Global: true, dataScope: iam.ScopeGlobal},
+		"own":         {OwnerID: owner, dataScope: iam.ScopeOwn},
+		"department":  {DepartmentIDs: []string{dept}, dataScope: iam.ScopeDepartment},
+		"descendants": {DepartmentIDs: diagnosticDescendants(t, s.pool, dept), dataScope: iam.ScopeDescendants},
+	}
 	compare := func(name, assetType string, filter ListFilter, sortField, direction string) {
 		t.Helper()
 		schema := assetschema.Types[assetType]
@@ -73,10 +79,16 @@ func TestPostgresListProjectionParity(t *testing.T) {
 				filter.Limit, filter.Offset = point.limit, point.offset
 				compare(fmt.Sprintf("%s-l%d-o%d", scope, point.limit, point.offset), assetType, filter, "updated_at", "DESC")
 			}
-			for _, search := range []string{"P20261015-100000-NOT-EXIST", "RARE1", "HALF-A", "中文", "%", "_"} {
+			for _, search := range []string{"P20261015-100000-NOT-EXIST", "RARE1", "HALF-A", "中文", "%", "_", `\%`, `\_`, `\\`} {
 				filter := base
 				filter.Limit, filter.Search = 20, search
 				compare(scope+"-search-"+search, assetType, filter, "updated_at", "DESC")
+				if assetType == "responsible-department" {
+					filter.Limit = 100
+					compare(scope+"-search-l100-"+search, assetType, filter, "updated_at", "DESC")
+					filter.Limit, filter.Offset = 20, 20
+					compare(scope+"-search-page-2-"+search, assetType, filter, "updated_at", "DESC")
+				}
 			}
 			filter := base
 			filter.IncludeDeleted, filter.Limit = true, 20

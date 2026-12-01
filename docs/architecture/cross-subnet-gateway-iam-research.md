@@ -2,6 +2,8 @@
 
 调研日期：2026-10-20。范围：当前工作区中的 Go 平台代码、Compose 配置及官方技术资料。本文为设计建议，未启动分网段环境、注入故障或完成跨机实测。
 
+2026-10-30 补充了文末的 Kubernetes 调度与管理方案。前文“当前实现”描述保留为 10 月 20 日的调研快照；最新 Compose 已增加多副本、固定 IAM 签名密钥挂载、独立迁移进程和退出预算，不能继续把这些视为尚未完成的工作。
+
 这里把“跨端”理解为跨主机、跨网段或跨园区部署。如果只是浏览器、桌面端、移动端接入同一后端，主要变化是客户端登录流程与令牌存储，不必因此拆分后端网段。
 
 结论：可以用 Docker Compose 的多个 bridge 网络与不同 subnet 做第一阶段验证。网络可达性、应用路由和身份权限必须分别设计；修改 Gateway 的 upstream 地址，不能自动提供跨网段路由、数据隔离或权限隔离。
@@ -215,3 +217,125 @@ Docker bridge 主要覆盖单主机网络实验。真实跨主机部署还需验
 4. 运行断网、延迟、撤权和异步任务用例，测量 IAM 调用对业务延迟的实际贡献。
 5. 如数据证明有必要，再引入 JWKS、本地策略和有明确撤权时间上界的缓存；存在独立站点时增加区域 Gateway 和站点资源边界。
 6. 在至少两台真实主机或目标云网络中完成最终验收，再讨论生产切换。
+
+2026-10-30 补充：使用 Kubernetes 管理跨网段部署。
+
+如果目标包括多主机调度、自动恢复、弹性伸缩和统一发布，建议将 Kubernetes 纳入正式方案。Compose 多网络主要用于验证连通性和隔离规则；Kubernetes 可以接管工作负载的生命周期，但仍依赖底层网络、存储和应用权限设计。以下为选型与迁移建议，未安装集群或执行迁移。
+
+应先决定集群边界，再选择组件。
+
+| 实际环境 | 建议 | 判断依据 |
+| --- | --- | --- |
+| 同一机房/VPC 内多个稳定互通子网 | 一个集群，多个节点池 | 可以统一调度，并用节点标签与网络策略限制位置和通信 |
+| 同一区域内多个可用区 | 一个跨可用区集群 | 控制面、工作负载和存储都需要按故障域设计 |
+| 跨园区、云与本地、链路可能中断 | 各园区独立集群，统一发布管理 | 本地控制面可继续调度，避免把广域网抖动扩大到整个集群；业务能否独立运行仍取决于 IAM、数据库等依赖 |
+| 需要按容量在多个集群间自动分配副本 | 多集群调度层 | 原生 kube-scheduler 只处理所属集群；不是安装多个集群后便自动实现全局调度 |
+
+单集群跨可用区是 Kubernetes 官方支持的部署模式；将高延迟或不稳定园区拆成独立集群是本项目的架构建议，不是“任何跨网段都必须多集群”的限制。[Kubernetes 多可用区部署](https://kubernetes.io/docs/setup/best-practices/multiple-zones/)
+
+自动化职责应明确分工：
+
+| 需求 | 对应机制 | 本项目落点 |
+| --- | --- | --- |
+| 选择运行节点 | kube-scheduler、资源 requests、node affinity | 按允许的站点、容量、数据位置选择节点 |
+| 分散副本 | topologySpreadConstraints、反亲和性 | IAM、Gateway、资产 API 的副本分散到节点或可用区 |
+| 进程失败或节点故障后的恢复 | Deployment 控制器、探针、节点故障处理 | 在符合约束且有容量的节点重建实例；不是内存状态的在线迁移 |
+| API 扩缩容 | HPA 与指标服务/适配器 | 先设 CPU/内存 requests，再根据负载选择指标 |
+| Worker 扩缩容 | KEDA RabbitMQ scaler | 根据队列负载调节现有常驻 Worker 的副本数 |
+| 内部发现与访问地址 | ClusterIP Service、集群 DNS | 内部服务不依赖固定 Pod IP；替代现有 service-lb 的相应发现/分流职责 |
+| 外部入口 | Gateway API 及其控制器/数据面 | 配置域名、TLS、HTTP 路由和外部负载均衡接入 |
+| 多环境/多集群发布 | GitOps，例如 Argo CD ApplicationSet | 按环境或集群标签维护应用版本和配置 |
+
+拓扑约束主要影响调度，不保证运行中的实例在标签或负载变化后自动重新均衡；硬性站点约束也意味着该站点容量耗尽时 Pod 可能 Pending。HPA 增加副本不等于增加物理机器，节点扩容还需要独立的节点供给机制。[拓扑分布约束](https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/)、[HPA](https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/)、[节点自动扩容](https://kubernetes.io/docs/concepts/cluster-administration/node-autoscaling/)
+
+对于当前 Worker，优先使用 Deployment 配合 KEDA，保留已有 RabbitMQ 消费、任务租约和幂等机制，不必为了迁移而把每个消息改成 Kubernetes Job。要结合单实例 WORKER_SLOTS、数据库连接预算和任务耗时设定伸缩上限；区分待消费消息、未确认消息和运行中任务，避免长任务执行期间误缩容。Publisher 的 Outbox 积压也需要独立监测，不能只看 RabbitMQ 队列长度。[KEDA RabbitMQ scaler](https://keda.sh/docs/2.21/scalers/rabbitmq-queue/)
+
+Kubernetes 中的隔离方式与 Compose 多 bridge 网络并不一一对应。Namespace 是资源组织和权限作用域，不会自动给服务分配独立物理子网或阻断互访。需要采用支持 NetworkPolicy 的 CNI，先默认拒绝入站/出站，再按前文矩阵放行，并为 DNS 和必要基础设施开放路径。是否使用 overlay、路由或其他网络模式，由实际节点网络决定；节点网、Pod 网、Service 网及 VPN 地址规划需要协调。[NetworkPolicy 官方说明](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
+
+需要业务留在某个园区时，用经过运维控制的节点标签及 node affinity 约束放置；网络访问策略仍需单独配置。标签不是防火墙，逻辑域也不自动等于物理隔离。强互不信任的安全域应评估独立集群。
+
+Gateway API 是路由配置规范，需要实际控制器和数据面才能处理请求。根据最新提交 `7768ab4`，HAProxy 已直接承担公共路由、CORS、错误响应和请求 ID，Go Gateway 只属于 `gateway-rollback` profile。迁移 Kubernetes 应沿用这个职责划分，采用 HAProxy 入口或所选控制器的数据面直接访问业务后端；不要重新把 Go Gateway 加回默认请求链路。切换控制器时必须逐项验证当前入口契约，而非只迁移路径规则。Gateway API 不自动实现业务 IAM，跨集群 Service 访问也需要额外的发现、路由和信任配置。[Gateway API 官方说明](https://gateway-api.sigs.k8s.io/docs/introduction/)
+
+权限仍分成三个层面：Kubernetes RBAC 控制谁能操作 Deployment、Secret 等 Kubernetes API 资源；服务身份与 mTLS 控制内部调用者；业务 IAM 控制用户能访问哪些资产和执行哪些操作。为每个工作负载配置最小权限 ServiceAccount，但仅创建 ServiceAccount 不会让业务 HTTP 接口自动认证；如要使用其令牌或工作负载身份，接收方仍须完成可信验证、受众检查和业务授权。[Kubernetes RBAC](https://kubernetes.io/docs/reference/access-authn-authz/rbac/)
+
+多集群场景中，Argo CD ApplicationSet 可按已注册集群及标签生成发布目标，适合先实现统一版本和配置管理。它不是跨集群容量调度器。确实需要基于容量或集群故障重新分配工作负载时，再评估 Karmada 等多集群调度工具；即使能重建工作负载，数据库复制、对象可用性、入口切换和写入防重复仍须另外设计。[Argo CD 集群生成器](https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/Generators-Cluster/)、[Karmada 故障转移](https://karmada.io/docs/userguide/failover/application-failover/)
+
+当前项目可以按以下顺序迁移：
+
+1. 将 Web、IAM、资产、任务 API、Publisher 和 Worker 包装为独立 Deployment，使用 Service DNS；HAProxy 按入口部署方式冗余运行，Go Gateway 继续仅作显式回退。镜像由 CI 构建并推送到节点可访问的镜像仓库。
+2. 将现有 iam-migrate、asset-migrate、task-migrate 转成发布阶段的独立 Job。迁移成功再推进相应应用，避免每个业务副本启动都并发修改数据库；迁移仍需幂等和并发保护。Kubernetes 没有与 Compose depends_on 完全等同的启动依赖保证，应用需处理依赖暂不可用。
+3. 接入现有 readiness/liveness 与优雅退出。将 Compose 退出预算迁到 terminationGracePeriodSeconds，并计算应用 drain、HTTP 请求、Worker 续租和消息 ACK 的完整时间；当前 Worker 的 75 秒宽限仅作为已有起点，不能保证所有任务自然完成。
+4. 配置 requests/limits、NetworkPolicy、Secret 与最小服务账号，先验证固定副本数下的节点故障、滚动发布和权限隔离。IAM 当前已有固定私钥挂载，迁移时保留稳定密钥和副本一致性，并逐步完善轮换。
+5. 在观测数据支持后启用 API HPA、Worker KEDA 和扩缩容上限。对 PostgreSQL、RabbitMQ、MinIO 优先保持现有受控数据环境或使用具备明确高可用方案的托管服务/Operator。
+6. 通过 GitOps 管理部署；有多个独立园区时再增加多集群分发，最后根据真实需求评估跨集群调度。
+
+StatefulSet 提供稳定的工作负载标识与持久卷关联，不会自动把单实例 PostgreSQL、RabbitMQ 或 MinIO 变成具备正确复制和故障切换的集群。也不能把依赖某台机器本地卷的服务自由调度到另一台机器并假定数据随之移动。[StatefulSet 官方说明](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/)
+
+本地验证可以继续使用 Docker，通过 kind 创建“一个控制面 + 多个 worker 节点”的集群，安装支持策略的 CNI，验证调度、NetworkPolicy、滚动更新和自动扩缩容。kind 的多个节点容器仍可能共享宿主机与底层网络；贴上 zone 标签只模拟调度域，不能证明真实跨子网连通性或控制面高可用。之后在不同子网的虚拟机/主机上复测 CNI、路由、MTU、存储挂载和网络分区；多园区方案则增加双集群实验。[kind 配置文档](https://kind.sigs.k8s.io/docs/user/configuration/)
+
+2026-10-30 再核对：基于 `7768ab4` 的 HAProxy 跨主机设计。
+
+本次阅读了 `deploy/haproxy/haproxy.cfg`、`compose.yaml`、`scripts/rolling-deploy.ps1`、应用 readiness/退出实现及 10 月 24 日验收摘要。下面是对最新实现的解释和下一阶段设计，没有重新执行验收，也没有改变运行环境。
+
+目前默认请求路径为“客户端 → service-lb/HAProxy → IAM、Asset、Task API、Governance 或 Web”。内部 IAM 调用走 `service-lb:18081`，内部资产调用走 `service-lb:18082`，与公共入口共用同一个 HAProxy 进程。IAM、Asset、Task API、Publisher、Worker 各有两个副本，但它们仍由一个 Docker Engine 上的 Compose 管理；service-lb、数据设施和本地卷没有因此获得主机级冗余。
+
+HAProxy 和 Kubernetes 的“调度”作用于不同对象：前者为请求选择已经存在的后端，后者为待运行的 Pod 选择节点。维持期望副本数、处理节点失联、创建替代 Pod 还涉及 Kubernetes 控制器和 kubelet，不能把所有恢复能力都归给 Scheduler。[HAProxy 健康检查](https://www.haproxy.com/documentation/haproxy-configuration-tutorials/reliability/health-checks/)、[Kubernetes Scheduler](https://kubernetes.io/docs/concepts/scheduling-eviction/kube-scheduler/)
+
+| 事件 | 当前 HAProxy 的作用 | 还需要的生命周期管理 |
+| --- | --- | --- |
+| 某资产实例不再 ready | 检查失败后将其摘出资产池，向其余可用实例转发 | 恢复进程或重建实例，补回期望容量 |
+| 实例退出，但 Docker 主机正常 | 摘除地址；实例重新就绪后可恢复分流 | Docker restart policy 可处理符合策略的进程退出 |
+| 实例一直运行但不健康 | 摘除，不负责重启 | Docker healthcheck 本身不等于自动修复；需外部管理或合适的 Kubernetes liveness 策略 |
+| 整台应用主机失联 | 只要代理仍存活且有其他可达后端，就能继续分流 | 由控制器在具备容量和依赖条件的其他节点创建替代实例 |
+| 业务负载增加 | 在已有池中分配请求 | HPA/KEDA 或其他伸缩系统创建更多实例；必要时另行扩节点 |
+| 更新服务版本 | 配合健康状态与排空切换流量 | 当前脚本执行替换；Kubernetes Deployment 可提供声明式滚动控制 |
+
+Docker 的 restart policy 处理进程退出/Daemon 重启等条件，不会因为 HAProxy 将实例标记为 DOWN 就自动在另一台主机创建容器。[Docker restart policy](https://docs.docker.com/engine/containers/start-containers-automatically/)
+
+健康检查也必须区分语义。当前业务 `/health/ready` 检查本服务数据库且在排空时失败，`/health/live` 不探测下游依赖；这一分离应保留。迁移 Kubernetes 时，readiness 控制是否接流量，liveness 失败可触发容器重启。不能把数据库暂时不可达当作必须重启所有应用的理由。[Kubernetes 探针](https://kubernetes.io/docs/concepts/workloads/pods/probes/)
+
+现有 `inter 2s fall 2 rise 2`、1 秒检查超时与应用 7 秒排空等待是本地实验参数。10 月 24 日摘要记录了单次约 3.094 秒的强杀摘流观察，但这不是跨机故障恢复上界。跨网段需要测量探测、DNS、负载均衡配置传播和链路抖动，再重新核对排空窗口。
+
+若近期只部署到少量固定、稳定互通的应用主机，可以先保留 HAProxy + 每主机 Compose，并采用以下逻辑拓扑：
+
+```mermaid
+flowchart LR
+    U[客户端] --> L[具备接管能力的入口 LB 或 VIP]
+    L --> H1[HAProxy A]
+    L --> H2[HAProxy B]
+    H1 --> A[A 主机业务实例]
+    H1 --> B[B 主机业务实例]
+    H2 --> A
+    H2 --> B
+    A --> D[独立规划 HA 的数据库 MQ 对象存储]
+    B --> D
+```
+
+图中两个 HAProxy 必须落在不同主机/故障域；可以与业务共置，但需要计入共置故障影响。入口可采用托管 LB，或目标网络明确支持的 VIP 接管机制。不能假设不同子网之间可直接使用二层 VIP 漂移；放置两个代理而没有稳定入口和接管机制，也不能保证用户继续访问。
+
+上述共同后端池假设 A/B 是同一逻辑服务、使用一致身份体系且访问同一权威数据或具备正确复制语义。如果各园区拥有独立数据，必须先按经过授权的站点/租户选择区域，再在该区域的等价副本间分流；不能把所有园区实例直接合进一个 round-robin 池。高延迟或不稳定跨园区场景仍优先独立集群/本地数据依赖，并明确中心 IAM 中断时的授权策略。
+
+这条路线需要具体调整：
+
+1. 把现有 Compose 拆成入口、应用节点、数据设施及一次性迁移职责。各应用节点先各放一个 IAM/Asset/Task 等实例，总副本跨主机分散；不要在每台机器复制整份 Compose 后各自生成独立数据库、队列和 IAM 密钥。
+2. 当前 resolver 是 `127.0.0.11`，服务记录来自本机 Docker 网络。跨主机要使用可达的私网主机地址/端口、统一 DNS A/SRV 服务发现或其他受控注册机制。HAProxy 的 DNS 发现能跟随记录变化，但不会替代提供记录的注册系统，也不会创建实例。普通 Compose 的同名网络不会自动跨主机连接。[HAProxy DNS 发现](https://www.haproxy.com/documentation/haproxy-configuration-tutorials/proxying-essentials/dns-resolution/)
+3. 后端通过绑定指定私网地址的端口或受控容器路由暴露给代理，防火墙只允许对应代理/调用者。IAM、资产内部入口要有稳定且冗余的私网访问地址；公共 HAProxy 与内部服务发现可以分离，防止公共入口故障同时切断所有内部授权。
+4. 配置生产 TLS、内部链路加密与服务身份。当前入口只监听 HTTP，数据库连接使用 `sslmode=disable`，MQ 使用 `amqp://`，不能只替换地址便认为已经完成跨安全域部署。
+5. 若前置 LB 在 HAProxy 之前终止 TLS，当前 `ssl_fc` 判断及覆盖 X-Forwarded-For 的逻辑需要与可信代理链配套调整；可选择透传 TLS 由 HAProxy 终止，或使用明确受信的转发/PROXY protocol 方案。不要直接信任外部自报的地址/协议头。IAM 的 `TRUSTED_PROXY_CIDRS` 应改成实际受控代理来源，而不是信任所有新网段；这还关系到基于 IP 的登录限流正确性。
+6. 将 `web_assets` 的跨版本静态资源保留策略迁到统一对象存储/CDN或明确同步的发布制品。Docker 本地命名卷不会自动跨机器共享。PostgreSQL、RabbitMQ、MinIO 各自设计复制、仲裁、主节点发现及恢复；不要将两个独立 PostgreSQL 写库放进 round-robin。
+7. 把本机滚动脚本升级为跨主机发布流程：固定镜像 digest，先验证兼容迁移，逐主机启动新实例，确认其已被实际 HAProxy 池接受，再排空旧实例。保留至少所需健康副本和连接余量；主机失联后的自动补建若有要求，还需外部控制系统。
+
+本机 `scripts/rolling-deploy.ps1` 操作单个 Compose 项目和当前 Docker context。它通过应用排空配合健康检查完成替换，没有实现跨主机持续调度；8 个 server-template 槽位只是当前每服务的发现上限，发布还预留一个临时实例位置。
+
+另外，HAProxy 公共 `/health/ready` 和 `/health/live` 当前都由入口直接返回 200，说明该进程可以处理探测，并不证明其业务池健康。生产应分开监测代理自身存活、每个后端池容量及关键业务路径；不能将一个业务域失败简单转化为所有域共同下线。
+
+若目标明确要求自动补回副本、节点放置、频繁滚动和弹性扩缩，建议直接将 Kubernetes 作为下一阶段编排底座，同时沿用已验证的 HAProxy 入口职责：
+
+- 对外由冗余入口数据面承接流量，选择与实际版本兼容的 Kubernetes 控制器，或为外置 HAProxy 配置受控的 Kubernetes 入口目标。普通 HAProxy 配置文件不会自行监听 Kubernetes API 并跟踪 Pod 生命周期。
+- 内部调用改为 Kubernetes Service DNS；通常无需让 Asset→IAM、Worker→Asset 都经过公共 HAProxy。根据控制器实现，外部数据面可以直接选择就绪 Pod，也可以转发到 Service，不应强行保留两层重复后端池。
+- Deployment 管理期望副本和滚动更新；把当前 migrate-only 进程变成受控发布 Job；迁移幂等、版本兼容与权限仍由应用及发布流程保障。
+- 保留当前固定 IAM 密钥、数据库共享会话/登录限制、业务授权、任务幂等、租约及 ACK 逻辑。HAProxy 或 Kubernetes 不能替代这些正确性保障。
+- 将 readiness、liveness、退出预算和资源限制显式配置到工作负载；HTTP 150 秒和 Worker 75 秒是现有 Compose 宽限起点，需纳入 Kubernetes 终止时序复测。
+- 根据业务目标设置副本跨节点/区域分布、资源 requests、网络策略及 HPA/KEDA。控制面和数据设施也必须满足故障域与容量要求，不能仅迁移 YAML 就宣称高可用。
+
+少量固定节点并接受人工或脚本修复时，HAProxy + Compose 仍是合理选择。自动修复和持续调度的需求越强，自建脚本需要补齐的控制逻辑越多，采用 Kubernetes 的收益也越明确。无论选哪条路线，下一轮应增加代理节点故障、整台应用主机失联、内部 IAM 入口故障、跨网段 DNS/链路异常以及存储接管测试；现有单机验收不能替代这些场景。

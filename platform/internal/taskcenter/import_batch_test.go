@@ -21,9 +21,10 @@ func TestImportBatcherRealEncodingAndStableRows(t *testing.T) {
 				if wide {
 					fields["remarks"] = strings.Repeat("<&>中文", 180)
 				}
-				all := make([]map[string]any, count)
+				all := make([]importTaskRow, count)
 				for i := range all {
-					all[i] = fields
+					// Sparse row numbers model a page with earlier checkpoints already omitted.
+					all[i] = importTaskRow{Number: 2*i + 2, ImportRow: asset.ImportRow{Key: fmt.Sprintf("%s:%d", task.ID, 2*i+2), Fields: fields}}
 				}
 				limits := asset.BatchLimits{MaxRows: 500, MaxBodyBytes: 1 << 20}
 				batcher, err := newImportBatcher(task, limits)
@@ -46,7 +47,7 @@ func TestImportBatcherRealEncodingAndStableRows(t *testing.T) {
 						t.Fatalf("real encoding=%d predicted=%d hard=%d err=%v", len(encoded), size, limits.MaxBodyBytes, err)
 					}
 					for i, row := range rows {
-						if row.Key != fmt.Sprintf("%s:%d", task.ID, start+i+2) {
+						if row.Key != all[start+i].Key {
 							t.Fatal("CSV key changed across byte boundaries")
 						}
 					}
@@ -78,7 +79,7 @@ func TestImportBatcherHardLimitAndSafetyMargin(t *testing.T) {
 	for _, delta := range []int64{-1, 0, 1} {
 		t.Run(fmt.Sprint(delta), func(t *testing.T) {
 			fields := map[string]any{"department_name": "name", "department_code": "code", "remarks": strings.Repeat("x", int(hard-int64(len(empty))+delta))}
-			rows, end, size, err := batcher.next([]map[string]any{fields}, 0)
+			rows, end, size, err := batcher.next([]importTaskRow{{Number: 2, ImportRow: asset.ImportRow{Key: task.ID + ":2", Fields: fields}}}, 0)
 			if delta > 0 {
 				if !IsPermanentTaskError(err) || !strings.Contains(err.Error(), "CSV row 2") || !strings.Contains(err.Error(), "bytes") {
 					t.Fatalf("oversize must be explicit/permanent: %v", err)

@@ -3,11 +3,13 @@ package taskcenter
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -27,13 +29,12 @@ func TestPostgresWidePartialCommitLostHTTPRecovery(t *testing.T) {
 	}
 	defer assets.Close()
 	task := executionTestTask(t, s, "import")
-	const total = 600
+	const total = 900
+	remarks := strings.Repeat("<&>中文", 180)
 	var source strings.Builder
 	source.WriteString("department_name,department_code,remarks\n")
 	for i := 0; i < total; i++ {
-		source.WriteString("wide,PARTIAL,")
-		source.WriteString(strings.Repeat("<&>中文", 180))
-		source.WriteByte('\n')
+		fmt.Fprintf(&source, "wide,PARTIAL%d,%s\n", i+2, remarks)
 	}
 	input, _ := json.Marshal(map[string]any{"csv": source.String()})
 	if _, err = s.pool.Exec(t.Context(), `UPDATE task_report.tasks SET input=$2 WHERE id=$1`, task.ID, input); err != nil {
@@ -53,7 +54,7 @@ func TestPostgresWidePartialCommitLostHTTPRecovery(t *testing.T) {
 		_, _ = s.pool.Exec(context.Background(), `DELETE FROM asset.responsible_department_assets WHERE id IN(SELECT asset_id::text FROM asset.import_idempotency WHERE task_id=$1)`, task.ID)
 		_, _ = s.pool.Exec(context.Background(), `DELETE FROM asset.import_idempotency WHERE task_id=$1`, task.ID)
 	})
-	var calls, firstBatchRows atomic.Int32
+	var calls, firstBatchRows, replayedRows, replaySkipped atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/internal/v1/assets/batch-limits" {
 			_ = json.NewEncoder(w).Encode(asset.BatchLimits{MaxRows: 500, MaxBodyBytes: 1 << 20})
@@ -86,6 +87,19 @@ func TestPostgresWidePartialCommitLostHTTPRecovery(t *testing.T) {
 			_ = connection.Close()
 			return
 		}
+		if n > 2 {
+			for _, row := range request.Rows {
+				number, err := strconv.Atoi(strings.TrimPrefix(row.Key, task.ID+":"))
+				if err != nil || number <= int(firstBatchRows.Load())+1 || number > total+1 {
+					t.Errorf("checkpoint replay sent an already confirmed or invalid key %q", row.Key)
+				}
+				if row.Fields["department_code"] != "PARTIAL"+strconv.Itoa(number) || row.Fields["remarks"] != remarks {
+					t.Errorf("checkpoint replay changed the payload for %q", row.Key)
+				}
+			}
+			replayedRows.Add(int32(len(request.Rows)))
+			replaySkipped.Add(int32(result.Skipped))
+		}
 		_ = json.NewEncoder(w).Encode(result)
 	}))
 	defer server.Close()
@@ -117,10 +131,21 @@ func TestPostgresWidePartialCommitLostHTTPRecovery(t *testing.T) {
 	if staged != total || committed != int(firstBatchRows.Load()) || committed <= 0 || reserved <= committed || reserved >= total {
 		t.Fatalf("partial state=%d/%d/%d", staged, committed, reserved)
 	}
+	if total-committed <= asset.MaxImportBatchRows {
+		t.Fatal("retry must span more than one read page")
+	}
+	// A fresh worker must be able to resume even if the original CSV is unavailable.
+	if _, err = s.pool.Exec(t.Context(), `UPDATE task_report.tasks SET input=input-'csv' WHERE id=$1`, task.ID); err != nil {
+		t.Fatal(err)
+	}
 	forceDue(t, s, task.ID)
+	worker = NewWorker(s, nil, client, &workerObjects{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	second := worker.process(t.Context(), deliver(2))
 	if !second.ack || second.err != nil {
 		t.Fatalf("second outcome=%+v", second)
+	}
+	if replayedRows.Load() != int32(total-committed) || replaySkipped.Load() != int32(reserved-committed) {
+		t.Fatalf("replayed/skipped by asset service=%d/%d, want %d/%d", replayedRows.Load(), replaySkipped.Load(), total-committed, reserved-committed)
 	}
 	done, err := s.WorkerTask(t.Context(), task.ID)
 	if err != nil || done.State != Succeeded || done.Attempt != 2 || done.Result["created"] != float64(total-reserved) || done.Result["skipped"] != float64(reserved) || done.Result["committed"] != float64(total) {

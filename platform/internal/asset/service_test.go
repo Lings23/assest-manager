@@ -3,6 +3,9 @@ package asset
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -205,5 +208,151 @@ func TestOptimisticLockIsPreserved(t *testing.T) {
 		"department_name": "新名称",
 	}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("stale update did not conflict: %v", err)
+	}
+}
+
+type scopedFakeRepository struct {
+	*fakeRepository
+	getCalls          int
+	listVersionsCalls int
+	updateCalls       int
+	lastVersionFilter ListFilter
+	lastUpdateFilter  ListFilter
+	versionRows       []Version
+}
+
+func (r *scopedFakeRepository) Get(ctx context.Context, assetType, id string, includeDeleted bool) (Record, error) {
+	r.getCalls++
+	return r.fakeRepository.Get(ctx, assetType, id, includeDeleted)
+}
+
+func (r *scopedFakeRepository) ListVersions(ctx context.Context, assetType, id string) ([]Version, error) {
+	r.listVersionsCalls++
+	return r.fakeRepository.ListVersions(ctx, assetType, id)
+}
+
+func (r *scopedFakeRepository) ListAuthorizedVersions(_ context.Context, _ string, id string, filter ListFilter) ([]Version, error) {
+	r.lastVersionFilter = filter
+	record, ok := r.records[id]
+	if !ok || !matchesScope(record, filter) || (!filter.IncludeDeleted && record.DeletedAt != nil) {
+		return nil, ErrNotFound
+	}
+	return r.versionRows, nil
+}
+
+func (r *scopedFakeRepository) UpdateAuthorized(
+	_ context.Context, assetType, id string, version int64, _ string, filter ListFilter, patch map[string]any,
+) (Record, error) {
+	r.updateCalls++
+	r.lastUpdateFilter = filter
+	record, ok := r.records[id]
+	if !ok || record.DeletedAt != nil || !matchesScope(record, filter) {
+		return Record{}, ErrNotFound
+	}
+	fields, err := ValidateUpdate(assetType, record.Fields, patch)
+	if err != nil {
+		return Record{}, err
+	}
+	return r.fakeRepository.Update(context.Background(), assetType, id, version, "", fields)
+}
+
+func TestVersionsAndUpdateUseSingleAcquireScopedPaths(t *testing.T) {
+	now := time.Now()
+	repo := &scopedFakeRepository{
+		fakeRepository: newFakeRepository(),
+		versionRows:    []Version{{Version: 2, Action: "update"}, {Version: 1, Action: "create"}},
+	}
+	repo.records["asset-1"] = Record{
+		ID: "asset-1", Type: "responsible-department", OwnerID: "reporter-1",
+		DepartmentID: "dept-1", Version: 1, DeletedAt: &now,
+		Fields: map[string]any{"department_name": "信息中心", "head_phone": "13800000000"},
+	}
+	repo.records["asset-2"] = Record{
+		ID: "asset-2", Type: "responsible-department", OwnerID: "reporter-1",
+		DepartmentID: "dept-1", Version: 1,
+		Fields: map[string]any{"department_name": "信息中心", "head_phone": "13800000000"},
+	}
+	authorizer := &fakeAuthorizer{context: iam.AuthorizationContext{
+		Principal: iam.Principal{
+			UserID: "reviewer-1", DepartmentID: "dept-root",
+			Roles: []iam.Role{iam.RoleReviewer}, DataScope: iam.ScopeDescendants,
+		},
+		DepartmentIDs: []string{"dept-root", "dept-1"},
+	}}
+	service := NewService(repo, authorizer)
+
+	// Non-admin must still read versions of an authorized soft-deleted asset in one call.
+	versions, err := service.Versions(t.Context(), "token", "responsible-department", "asset-1")
+	if err != nil || len(versions) != 2 {
+		t.Fatalf("versions=%+v err=%v", versions, err)
+	}
+	if !repo.lastVersionFilter.IncludeDeleted || repo.getCalls != 0 || repo.listVersionsCalls != 0 {
+		t.Fatalf("expected single-call versions without Get/ListVersions fallback: filter=%+v get=%d list=%d",
+			repo.lastVersionFilter, repo.getCalls, repo.listVersionsCalls)
+	}
+
+	// Single-acquire UpdateAuthorized must preserve masking, validation, and scope checks.
+	updated, err := service.Update(t.Context(), "token", "responsible-department", "asset-2", 1, map[string]any{
+		"department_code": "D1",
+	})
+	if err != nil || updated.Version != 2 || updated.Fields["head_phone"] != "***" {
+		t.Fatalf("updated=%+v err=%v", updated, err)
+	}
+	if repo.updateCalls != 1 || repo.getCalls != 0 {
+		t.Fatalf("expected UpdateAuthorized without pre-Get: update=%d get=%d", repo.updateCalls, repo.getCalls)
+	}
+
+	authorizer.context.DepartmentIDs = []string{"dept-other"}
+	if _, err := service.Versions(t.Context(), "token", "responsible-department", "asset-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("out-of-scope versions leaked: %v", err)
+	}
+	if _, err := service.Update(t.Context(), "token", "responsible-department", "asset-2", 2, map[string]any{"department_code": "D2"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("out-of-scope update leaked: %v", err)
+	}
+}
+
+func TestIAMAuthorizeTransportPoolSize(t *testing.T) {
+	transport := iamAuthorizeTransport()
+	if transport.MaxIdleConnsPerHost < 64 || transport.MaxIdleConns < 64 {
+		t.Fatalf("unexpectedly small IAM idle pool: %+v", transport)
+	}
+	if transport.IdleConnTimeout <= 0 || transport.IdleConnTimeout > 5*time.Second {
+		t.Fatalf("expected IdleConnTimeout <= 5s below HAProxy keep-alive, got %s", transport.IdleConnTimeout)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
+func TestIAMAuthorizerRetriesPreResponseIdleClose(t *testing.T) {
+	attempts := 0
+	auth := &IAMAuthorizer{
+		endpoint: "http://iam.local/api/v1/auth/authorize",
+		client: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			attempts++
+			if attempts == 1 {
+				return nil, io.EOF
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"principal":{"user_id":"u-1"}}`)),
+			}, nil
+		})},
+	}
+	ctx, err := auth.Authorize(t.Context(), "Bearer tok", "asset:read")
+	if err != nil || ctx.Principal.UserID != "u-1" || attempts != 2 {
+		t.Fatalf("expected single EOF retry to succeed: attempts=%d ctx=%+v err=%v", attempts, ctx, err)
+	}
+
+	attempts = 0
+	auth.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		attempts++
+		return &http.Response{StatusCode: http.StatusInternalServerError, Body: io.NopCloser(strings.NewReader(""))}, nil
+	})
+	if _, err := auth.Authorize(t.Context(), "Bearer tok", "asset:read"); err == nil || attempts != 1 {
+		t.Fatalf("must not retry HTTP 500: attempts=%d err=%v", attempts, err)
 	}
 }

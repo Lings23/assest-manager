@@ -66,6 +66,7 @@ type upstreamKey struct {
 	status    int
 }
 type dbKey struct{ pool, route, operation string }
+type searchProbeKey struct{ scope, outcome string }
 type upstreamMetric struct {
 	durationMetric
 	receivedBytes     atomic.Uint64
@@ -75,14 +76,17 @@ type upstreamMetric struct {
 // Metrics uses only application-controlled route patterns and bounded labels.
 // IDs, tokens, raw paths, SQL statements and query fingerprints are never labels.
 type Metrics struct {
-	service  string
-	mu       sync.RWMutex
-	http     map[httpStatusKey]*durationMetric
-	inflight map[httpRouteKey]*atomic.Int64
-	upstream map[upstreamKey]*upstreamMetric
-	database map[dbKey]*durationMetric
-	stages   map[string]*durationMetric
-	pools    map[string]func() PoolSnapshot
+	service         string
+	mu              sync.RWMutex
+	http            map[httpStatusKey]*durationMetric
+	inflight        map[httpRouteKey]*atomic.Int64
+	upstream        map[upstreamKey]*upstreamMetric
+	database        map[dbKey]*durationMetric
+	stages          map[string]*durationMetric
+	pools           map[string]func() PoolSnapshot
+	searchGate      durationMetric
+	searchGateWaits atomic.Uint64
+	searchProbes    map[searchProbeKey]*atomic.Uint64
 }
 
 var serviceMetrics sync.Map
@@ -91,7 +95,7 @@ func MetricsFor(service string) *Metrics {
 	if actual, ok := serviceMetrics.Load(service); ok {
 		return actual.(*Metrics)
 	}
-	metric := &Metrics{service: service, http: map[httpStatusKey]*durationMetric{}, inflight: map[httpRouteKey]*atomic.Int64{}, upstream: map[upstreamKey]*upstreamMetric{}, database: map[dbKey]*durationMetric{}, stages: map[string]*durationMetric{}, pools: map[string]func() PoolSnapshot{}}
+	metric := &Metrics{service: service, http: map[httpStatusKey]*durationMetric{}, inflight: map[httpRouteKey]*atomic.Int64{}, upstream: map[upstreamKey]*upstreamMetric{}, database: map[dbKey]*durationMetric{}, stages: map[string]*durationMetric{}, pools: map[string]func() PoolSnapshot{}, searchProbes: map[searchProbeKey]*atomic.Uint64{}}
 	actual, _ := serviceMetrics.LoadOrStore(service, metric)
 	return actual.(*Metrics)
 }
@@ -257,6 +261,44 @@ func (m *Metrics) ObserveStage(stage string, duration time.Duration, err error) 
 	metric.observe(duration, err != nil, isTimeout(err))
 }
 
+func boundedSearchScope(scope string) string {
+	switch scope {
+	case "global", "department", "descendants", "own":
+		return scope
+	default:
+		return "other"
+	}
+}
+
+func (m *Metrics) ObserveAssetSearchGate(waited time.Duration, queued, timedOut bool) {
+	if m == nil {
+		return
+	}
+	m.searchGate.observe(waited, timedOut, timedOut)
+	if queued {
+		m.searchGateWaits.Add(1)
+	}
+}
+
+func (m *Metrics) ObserveAssetSearchProbe(scope string, saturated bool) {
+	if m == nil {
+		return
+	}
+	outcome := "narrow"
+	if saturated {
+		outcome = "saturated"
+	}
+	key := searchProbeKey{scope: boundedSearchScope(scope), outcome: outcome}
+	m.mu.Lock()
+	counter := m.searchProbes[key]
+	if counter == nil {
+		counter = &atomic.Uint64{}
+		m.searchProbes[key] = counter
+	}
+	m.mu.Unlock()
+	counter.Add(1)
+}
+
 func (m *Metrics) Handler(token string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -337,16 +379,34 @@ func (m *Metrics) write(w io.Writer) {
 		snapshot := source
 		entries = append(entries, entry{key: "pool" + labels, emit: func() { snapshot().write(w, labels) }})
 	}
+	for key, value := range m.searchProbes {
+		labels := fmt.Sprintf("%s,scope=%q,outcome=%q", service, key.scope, key.outcome)
+		counter := value
+		entries = append(entries, entry{key: "search_probe" + labels, emit: func() {
+			fmt.Fprintf(w, "service_asset_search_probes_total{%s} %d\n", labels, counter.Load())
+		}})
+	}
+	var searchGateCount uint64
+	for i := range m.searchGate.buckets {
+		searchGateCount += m.searchGate.buckets[i].Load()
+	}
+	if searchGateCount > 0 {
+		entries = append(entries, entry{key: "search_gate" + service, emit: func() {
+			m.searchGate.write(w, "service_asset_search_gate_wait_seconds", service)
+			fmt.Fprintf(w, "service_asset_search_gate_waits_total{%s} %d\nservice_asset_search_gate_timeouts_total{%s} %d\n", service, m.searchGateWaits.Load(), service, m.searchGate.timeouts.Load())
+		}})
+	}
 	m.mu.RUnlock()
 	// Headers are written once; histogram samples remain cumulative and atomic.
 	fmt.Fprintln(w, "# HELP service_http_duration_seconds Handler lifetime; includes nested operations and excludes post-return server flushing.")
 	fmt.Fprintln(w, "# HELP service_upstream_duration_seconds Client call lifetime through body EOF or Close, including consumer pacing; do not add to enclosing spans.")
 	fmt.Fprintln(w, "# HELP service_database_duration_seconds Conn query/COPY lifetime includes row consumption and excludes pool acquisition; ACQUIRE measures acquisition and possible connection construction.")
 	fmt.Fprintln(w, "# HELP service_task_stage_duration_seconds Worker stages; dispatch_wait is claim database time minus scheduled due time, excluding planned retry delay.")
-	for _, name := range []string{"service_http_duration_seconds", "service_upstream_duration_seconds", "service_database_duration_seconds", "service_task_stage_duration_seconds"} {
+	fmt.Fprintln(w, "# HELP service_asset_search_gate_wait_seconds Wait time before entering asset search database execution; separates search concurrency throttling from connection pool waits.")
+	for _, name := range []string{"service_http_duration_seconds", "service_upstream_duration_seconds", "service_database_duration_seconds", "service_task_stage_duration_seconds", "service_asset_search_gate_wait_seconds"} {
 		fmt.Fprintf(w, "# TYPE %s histogram\n", name)
 	}
-	for _, name := range []string{"service_http_requests_total", "service_http_timeouts_total", "service_upstream_errors_total", "service_upstream_timeouts_total", "service_upstream_response_body_bytes_total", "service_upstream_declared_request_body_bytes_total", "service_database_errors_total", "service_task_stage_errors_total", "service_db_pool_wait_total", "service_db_pool_wait_seconds_total", "service_db_pool_canceled_acquires_total", "service_db_pool_acquires_total", "service_db_pool_acquire_seconds_total", "service_go_gc_cycles_total", "service_go_gc_pause_seconds_total", "service_process_cpu_seconds_total"} {
+	for _, name := range []string{"service_http_requests_total", "service_http_timeouts_total", "service_upstream_errors_total", "service_upstream_timeouts_total", "service_upstream_response_body_bytes_total", "service_upstream_declared_request_body_bytes_total", "service_database_errors_total", "service_task_stage_errors_total", "service_asset_search_gate_waits_total", "service_asset_search_gate_timeouts_total", "service_asset_search_probes_total", "service_db_pool_wait_total", "service_db_pool_wait_seconds_total", "service_db_pool_canceled_acquires_total", "service_db_pool_acquires_total", "service_db_pool_acquire_seconds_total", "service_go_gc_cycles_total", "service_go_gc_pause_seconds_total", "service_process_cpu_seconds_total"} {
 		fmt.Fprintf(w, "# TYPE %s counter\n", name)
 	}
 	for _, name := range []string{"service_http_inflight", "service_db_pool_max_open_connections", "service_db_pool_open_connections", "service_db_pool_in_use_connections", "service_db_pool_idle_connections", "service_db_pool_constructing_connections", "service_go_goroutines", "service_go_heap_alloc_bytes", "service_go_heap_inuse_bytes", "service_process_cpu_available", "service_process_rss_available", "service_process_resident_memory_bytes"} {

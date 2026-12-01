@@ -25,6 +25,7 @@ internal/、web/、main.go      已冻结的旧系统
 每个服务只允许访问自己拥有的 PostgreSQL Schema。跨服务读取必须通过 `/api/v1` REST API，状态传播使用 RabbitMQ 领域事件；禁止跨 Schema 直接查询。资产服务通过 IAM 授权接口获取实时用户状态和数据范围，不直接读取 `iam` Schema。
 
 异步文件链路详见 [MinIO 异步导入导出设计](minio-import-export.md)。
+行级检查点、Worker 强杀接管时序和 10 万行复测见 [批量导入断点续跑](import-checkpoint-recovery.md)。
 任务运行时与切换流程详见 [AMQP、独立 Publisher 与 Worker 原子认领方案](amqp-worker-publisher-plan.md)。
 实现、逐项故障证据及容量实测见 [AMQP 改造验收记录](amqp-worker-publisher-acceptance.md)。publisher/worker 的内部 `/metrics` 提供发布确认、Outbox、认领冲突、租约恢复、执行耗时和未确认消息指标。
 
@@ -46,7 +47,7 @@ HAProxy Community 与 Nginx OSS 的能力比较、选型理由及 Go Gateway 迁
 
 已有 HTTP consumer 部署应先按迁移方案停旧执行者并处理存量任务，再启动新 publisher/worker，避免旧新版本混跑。`task-report-service` 仅处理 API；`task-publisher` 只连接 PostgreSQL 与 AMQP；`task-worker` 默认 2 副本、每副本 1 个 slot，每个 slot 使用共享队列订阅、手动 ACK 和 `prefetch=1`。可用 `docker compose up -d --scale task-worker=2` 扩容，worker 不绑定固定宿主端口。
 
-worker 默认租约 90 秒、每 20 秒续租、任务上限 20 分钟、每 10 秒恢复过期执行、退出等待 60 秒；Compose 停机宽限 75 秒。RabbitMQ 配置显式设置确认超时 30 分钟，调整任务上限时应同步检查该预算。Management API 只用于管理界面和冒烟只读检查，业务运行使用 `RABBITMQ_URL`。旧格式消息兼容开关默认关闭。
+worker 默认租约 60 秒，每 20 秒续租，每 5 秒扫描过期执行。任务上限为 20 分钟，退出等待为 60 秒，Compose 停机宽限为 75 秒。RabbitMQ 的确认超时为 30 分钟，调整任务上限时应同步检查该预算。Management API 用于管理界面和冒烟只读检查，业务运行使用 `RABBITMQ_URL`。旧格式消息兼容开关默认关闭。
 
 ## 工程约定
 

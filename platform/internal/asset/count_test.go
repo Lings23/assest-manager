@@ -21,6 +21,7 @@ func TestAssetFilterSQLDeniesEmptyScopeAndBindsSearch(t *testing.T) {
 		{ListFilter{Global: true}, "t.deleted_at IS NULL", nil},
 		{ListFilter{IncludeDeleted: true}, "FALSE", nil},
 		{ListFilter{OwnerID: "owner", DepartmentIDs: []string{"ignored"}}, "t.deleted_at IS NULL AND t.owner_id = $4", []any{"owner"}},
+		{ListFilter{DepartmentIDs: []string{"dept"}}, "t.deleted_at IS NULL AND t.department_id = $4", []any{"dept"}},
 		{ListFilter{DepartmentIDs: []string{"dept", "child"}}, "t.deleted_at IS NULL AND t.department_id = ANY($4)", []any{[]string{"dept", "child"}}},
 	}
 	for _, tc := range cases {

@@ -31,8 +31,10 @@ type workerStore interface {
 	Complete(context.Context, string, string, Execution, map[string]any) error
 	RetryOrDead(context.Context, string, string, Execution, string) (Task, error)
 	FailExecution(context.Context, string, string, Execution, string) (Task, error)
+	ImportRegistration(context.Context, Execution) (int, bool, error)
 	RecordImportRows(context.Context, Execution, []map[string]any) error
-	MarkRowsCommitted(context.Context, Execution, int, int) error
+	PendingImportRows(context.Context, Execution, int, int) ([]importTaskRow, error)
+	MarkRowsCommitted(context.Context, Execution, []int) error
 	CommittedRows(context.Context, Execution) (int, error)
 	RecoverExpired(context.Context, int) (int, error)
 	RecoverExpiredTask(context.Context, string, int64) error
@@ -52,7 +54,7 @@ type WorkerConfig struct {
 }
 
 func DefaultWorkerConfig() WorkerConfig {
-	return WorkerConfig{Slots: 2, LeaseDuration: 90 * time.Second, RenewInterval: 20 * time.Second, TaskTimeout: 20 * time.Minute, RecoveryInterval: 10 * time.Second, DrainTimeout: time.Minute}
+	return WorkerConfig{Slots: 2, LeaseDuration: 60 * time.Second, RenewInterval: 20 * time.Second, TaskTimeout: 20 * time.Minute, RecoveryInterval: 5 * time.Second, DrainTimeout: time.Minute}
 }
 
 type Worker struct {
@@ -484,7 +486,7 @@ func (w *Worker) execute(ctx context.Context, message Message, execution Executi
 	logger.Warn("task execution failed", "state", failed.State, "error", err, "duration_ms", time.Since(started).Milliseconds())
 	return deliveryAction{ack: true}
 }
-func (w *Worker) runImport(ctx context.Context, execution Execution) (map[string]any, error) {
+func (w *Worker) registerImport(ctx context.Context, execution Execution) (int, error) {
 	task := execution.Task
 	var source io.Reader
 	var body io.ReadCloser
@@ -492,14 +494,14 @@ func (w *Worker) runImport(ctx context.Context, execution Execution) (map[string
 		var err error
 		body, _, err = w.objects.Get(ctx, key)
 		if err != nil {
-			return nil, fmt.Errorf("read import source: %w", err)
+			return 0, fmt.Errorf("read import source: %w", err)
 		}
 		defer body.Close()
 		source = body
 	} else {
 		raw, ok := task.Input["csv"].(string)
 		if !ok {
-			return nil, PermanentFailure(fmt.Errorf("import payload is missing"))
+			return 0, PermanentFailure(fmt.Errorf("import payload is missing"))
 		}
 		source = strings.NewReader(raw)
 	}
@@ -508,61 +510,101 @@ func (w *Worker) runImport(ctx context.Context, execution Execution) (map[string
 	check, err := PreflightCSV(task.AssetType, source, true)
 	metrics.ObserveStage("import_parse", time.Since(stageStarted), err)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	if len(check.Errors) > 0 {
-		return nil, PermanentFailure(fmt.Errorf("import contains %d invalid rows", len(check.Errors)))
+		return 0, PermanentFailure(fmt.Errorf("import contains %d invalid rows", len(check.Errors)))
 	}
 	if err = ctx.Err(); err != nil {
-		return nil, err
-	}
-	limits, err := w.assets.BatchLimits(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("read asset batch limits: %w", err)
-	}
-	batcher, err := newImportBatcher(task, limits)
-	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	stageStarted = time.Now()
 	err = w.store.RecordImportRows(servicekit.WithDatabaseOperation(ctx, "task_record_rows"), execution, check.Rows)
 	metrics.ObserveStage("import_record_rows", time.Since(stageStarted), err)
 	if err != nil {
+		return 0, executionStoreError{err}
+	}
+	return len(check.Rows), nil
+}
+
+func (w *Worker) runImport(ctx context.Context, execution Execution) (map[string]any, error) {
+	task := execution.Task
+	total, registered, err := w.store.ImportRegistration(ctx, execution)
+	if err != nil {
 		return nil, executionStoreError{err}
 	}
-	created, skipped := 0, 0
-	for start := 0; start < len(check.Rows); {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		rows, end, requestBytes, err := batcher.next(check.Rows, start)
+	if !registered {
+		total, err = w.registerImport(ctx, execution)
 		if err != nil {
 			return nil, err
 		}
-		w.logger.Debug("import batch encoded", "task_id", task.ID, "first_csv_row", start+2, "rows", len(rows), "request_bytes", requestBytes)
-		stageStarted = time.Now()
-		batch, batchErr := w.assets.Batch(ctx, task.ID, task.AssetType, task.RequestedBy, task.DepartmentID, rows)
-		metrics.ObserveStage("import_asset_batch", time.Since(stageStarted), batchErr)
-		if batchErr != nil {
-			return nil, batchErr
-		}
-		created += batch.Created
-		skipped += batch.Skipped
-		stageStarted = time.Now()
-		err = w.store.MarkRowsCommitted(servicekit.WithDatabaseOperation(ctx, "task_mark_progress"), execution, start+2, end+1)
-		metrics.ObserveStage("import_mark_progress", time.Since(stageStarted), err)
+	}
+	metrics := servicekit.MetricsFor("task-worker")
+	var batcher *importBatcher
+	created := 0
+	const pageSize = asset.MaxImportBatchRows
+	for after := 1; total > 0; {
+		page, err := w.store.PendingImportRows(ctx, execution, after, pageSize)
 		if err != nil {
 			return nil, executionStoreError{err}
 		}
-		start = end
+		if len(page) == 0 {
+			break
+		}
+		if batcher == nil {
+			limits, err := w.assets.BatchLimits(ctx)
+			if err != nil {
+				return nil, fmt.Errorf("read asset batch limits: %w", err)
+			}
+			batcher, err = newImportBatcher(task, limits)
+			if err != nil {
+				return nil, err
+			}
+		}
+		for start := 0; start < len(page); {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			rows, end, requestBytes, err := batcher.next(page, start)
+			if err != nil {
+				return nil, err
+			}
+			w.logger.Debug("import batch encoded", "task_id", task.ID, "first_csv_row", page[start].Number, "rows", len(rows), "request_bytes", requestBytes)
+			stageStarted := time.Now()
+			batch, err := w.assets.Batch(ctx, task.ID, task.AssetType, task.RequestedBy, task.DepartmentID, rows)
+			metrics.ObserveStage("import_asset_batch", time.Since(stageStarted), err)
+			if err != nil {
+				return nil, err
+			}
+			created += batch.Created
+			rowNumbers := make([]int, 0, len(rows))
+			for _, row := range page[start:end] {
+				rowNumbers = append(rowNumbers, row.Number)
+			}
+			stageStarted = time.Now()
+			err = w.store.MarkRowsCommitted(servicekit.WithDatabaseOperation(ctx, "task_mark_progress"), execution, rowNumbers)
+			metrics.ObserveStage("import_mark_progress", time.Since(stageStarted), err)
+			if err != nil {
+				return nil, executionStoreError{err}
+			}
+			start = end
+		}
+		if len(page) < pageSize {
+			break
+		}
+		after = page[len(page)-1].Number
 	}
-	stageStarted = time.Now()
+	stageStarted := time.Now()
 	committed, err := w.store.CommittedRows(servicekit.WithDatabaseOperation(ctx, "task_final_audit"), execution)
 	metrics.ObserveStage("import_final_audit", time.Since(stageStarted), err)
 	if err != nil {
 		return nil, executionStoreError{err}
 	}
-	return map[string]any{"total": check.Total, "created": created, "skipped": skipped, "committed": committed}, nil
+	if committed != total {
+		return nil, executionStoreError{fmt.Errorf("import audit found %d committed rows, expected %d", committed, total)}
+	}
+	// Keep the result accounting for the whole file, including rows skipped at the checkpoint.
+	return map[string]any{"total": total, "created": created, "skipped": total - created, "committed": committed}, nil
 }
 func (w *Worker) runExport(ctx context.Context, execution Execution) (map[string]any, error) {
 	task := execution.Task

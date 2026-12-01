@@ -26,6 +26,7 @@ type workerMemoryStore struct {
 	claims, retries, completes, renewals, recovered, quarantined, terminated        atomic.Int32
 	result                                                                          map[string]any
 	committed                                                                       int
+	importRows                                                                      []importTaskRow
 }
 
 func newWorkerMemoryStore() *workerMemoryStore {
@@ -79,10 +80,24 @@ func (s *workerMemoryStore) RetryOrDead(context.Context, string, string, Executi
 	}
 	return Task{State: Failed}, nil
 }
-func (s *workerMemoryStore) RecordImportRows(context.Context, Execution, []map[string]any) error {
-	return s.progressErr
+func (s *workerMemoryStore) ImportRegistration(context.Context, Execution) (int, bool, error) {
+	return len(s.importRows), s.importRows != nil, nil
 }
-func (s *workerMemoryStore) MarkRowsCommitted(context.Context, Execution, int, int) error {
+func (s *workerMemoryStore) RecordImportRows(_ context.Context, e Execution, rows []map[string]any) error {
+	if s.progressErr != nil {
+		return s.progressErr
+	}
+	s.importRows = make([]importTaskRow, len(rows))
+	for i, fields := range rows {
+		s.importRows[i] = importTaskRow{Number: i + 2, ImportRow: asset.ImportRow{Key: fmt.Sprintf("%s:%d", e.ID, i+2), Fields: fields}}
+	}
+	return nil
+}
+func (s *workerMemoryStore) PendingImportRows(_ context.Context, _ Execution, after, limit int) ([]importTaskRow, error) {
+	start := min(after-1, len(s.importRows))
+	return s.importRows[start:min(start+limit, len(s.importRows))], nil
+}
+func (s *workerMemoryStore) MarkRowsCommitted(context.Context, Execution, []int) error {
 	return s.progressErr
 }
 func (s *workerMemoryStore) CommittedRows(context.Context, Execution) (int, error) {
@@ -348,6 +363,16 @@ func TestImportProgressDatabaseFailureDoesNotRetry(t *testing.T) {
 	action := testWorker(s, workerAssets{}).process(context.Background(), workerDelivery("import", 1))
 	if action.ack || s.retries.Load() != 0 {
 		t.Fatalf("database failure became retry: %+v", action)
+	}
+}
+func TestImportAuditMismatchDoesNotComplete(t *testing.T) {
+	s := newWorkerMemoryStore()
+	s.task.Kind = "import"
+	s.task.Input = map[string]any{"csv": "department_name,department_code\nResearch,RD\n"}
+	action := testWorker(s, workerAssets{}).process(context.Background(), workerDelivery("import", 1))
+	var storeErr executionStoreError
+	if action.ack || !errors.As(action.err, &storeErr) || s.completes.Load() != 0 || s.retries.Load() != 0 {
+		t.Fatalf("audit mismatch was not left for recovery: %+v", action)
 	}
 }
 func TestExportObjectsAreIsolatedByExecutionToken(t *testing.T) {

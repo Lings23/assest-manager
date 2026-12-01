@@ -3,6 +3,16 @@ name: asset-governance
 services:
   postgres:
     image: postgres:16-alpine@sha256:57c72fd2a128e416c7fcc499958864df5301e940bca0a56f58fddf30ffc07777
+    command:
+      - postgres
+      - -c
+      - shared_buffers=${POSTGRES_SHARED_BUFFERS:-512MB}
+      - -c
+      - max_wal_size=${POSTGRES_MAX_WAL_SIZE:-4GB}
+      - -c
+      - checkpoint_timeout=${POSTGRES_CHECKPOINT_TIMEOUT:-15min}
+      - -c
+      - checkpoint_completion_target=${POSTGRES_CHECKPOINT_COMPLETION_TARGET:-0.9}
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-asset_platform}
       POSTGRES_USER: ${POSTGRES_USER:-asset}
@@ -126,6 +136,8 @@ services:
     environment:
       <<: *http-env
       DB_MAX_CONNS: ${ASSET_DB_MAX_CONNS:-5}
+      ASSET_SEARCH_MAX_CONNS: ${ASSET_SEARCH_MAX_CONNS:-2}
+      ASSET_SEARCH_TIMEOUT: ${ASSET_SEARCH_TIMEOUT:-5s}
       IAM_SERVICE_URL: http://service-lb:18081
       INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?INTERNAL_SERVICE_TOKEN is required}
     depends_on:
@@ -188,11 +200,11 @@ services:
       ASSET_SERVICE_URL: http://service-lb:18082
       INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?INTERNAL_SERVICE_TOKEN is required}
       WORKER_SLOTS: ${WORKER_SLOTS:-1}
-      WORKER_LEASE_DURATION: ${WORKER_LEASE_DURATION:-90s}
+      WORKER_LEASE_DURATION: ${WORKER_LEASE_DURATION:-60s}
       WORKER_RENEW_INTERVAL: ${WORKER_RENEW_INTERVAL:-20s}
       WORKER_TASK_TIMEOUT: ${WORKER_TASK_TIMEOUT:-20m}
       RABBITMQ_CONSUMER_TIMEOUT: 30m
-      WORKER_RECOVERY_INTERVAL: ${WORKER_RECOVERY_INTERVAL:-10s}
+      WORKER_RECOVERY_INTERVAL: ${WORKER_RECOVERY_INTERVAL:-5s}
       WORKER_DRAIN_TIMEOUT: ${WORKER_DRAIN_TIMEOUT:-60s}
       WORKER_ALLOW_LEGACY_MESSAGES: ${WORKER_ALLOW_LEGACY_MESSAGES:-false}
     depends_on:

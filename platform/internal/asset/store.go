@@ -8,11 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"asset-platform/internal/assetschema"
+	"asset-platform/internal/iam"
 
 	"asset-platform/internal/servicekit"
 	"github.com/jackc/pgx/v5"
@@ -28,7 +31,10 @@ func Migrate(ctx context.Context, url string) error {
 func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
 
 type Store struct {
-	pool *pgxpool.Pool
+	pool          *pgxpool.Pool
+	metrics       *servicekit.Metrics
+	searchSem     chan struct{}
+	searchTimeout time.Duration
 }
 
 type ListFilter struct {
@@ -42,7 +48,13 @@ type ListFilter struct {
 	Limit          int
 	Offset         int
 	Internal       bool
+	dataScope      iam.DataScope
 }
+
+const (
+	defaultListLimit     = 20
+	defaultSearchTimeout = 5 * time.Second
+)
 
 type Version struct {
 	Version   int64           `json:"version"`
@@ -52,12 +64,47 @@ type Version struct {
 	CreatedAt time.Time       `json:"created_at"`
 }
 
+func defaultSearchConcurrency(maxPoolConns int32) int {
+	if maxPoolConns <= 1 {
+		return 1
+	}
+	limit := int(maxPoolConns) * 2 / 5
+	if limit < 1 {
+		return 1
+	}
+	return limit
+}
+
+func searchPolicyFromEnv(maxPoolConns int32) (int, time.Duration, error) {
+	maxConcurrent := defaultSearchConcurrency(maxPoolConns)
+	if raw := strings.TrimSpace(os.Getenv("ASSET_SEARCH_MAX_CONNS")); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil || value < 0 || value > 100 {
+			return 0, 0, fmt.Errorf("ASSET_SEARCH_MAX_CONNS must be between 0 and 100")
+		}
+		maxConcurrent = value
+	}
+	timeout := defaultSearchTimeout
+	if raw := strings.TrimSpace(os.Getenv("ASSET_SEARCH_TIMEOUT")); raw != "" {
+		parsed, err := time.ParseDuration(raw)
+		if err != nil || parsed < 0 || parsed > 10*time.Minute {
+			return 0, 0, fmt.Errorf("ASSET_SEARCH_TIMEOUT must be between 0 and 10m")
+		}
+		timeout = parsed
+	}
+	return maxConcurrent, timeout, nil
+}
+
 func OpenStore(ctx context.Context, databaseURL string, observation ...*servicekit.Metrics) (*Store, error) {
 	config, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("parse DATABASE_URL: %w", err)
 	}
 	if err := servicekit.ConfigurePool(config, 10); err != nil {
+		return nil, err
+	}
+	searchLimit, searchTimeout, err := searchPolicyFromEnv(config.MaxConns)
+	if err != nil {
 		return nil, err
 	}
 	var metrics *servicekit.Metrics
@@ -82,14 +129,50 @@ func OpenStore(ctx context.Context, databaseURL string, observation ...*servicek
 		pool.Close()
 		return nil, fmt.Errorf("apply asset migration: %w", err)
 	}
-	return &Store{pool: pool}, nil
+	var searchSem chan struct{}
+	if searchLimit > 0 {
+		searchSem = make(chan struct{}, searchLimit)
+	}
+	return &Store{
+		pool:          pool,
+		metrics:       metrics,
+		searchSem:     searchSem,
+		searchTimeout: searchTimeout,
+	}, nil
+}
+
+func (s *Store) acquireSearchSlot(ctx context.Context) (func(), error) {
+	if s.searchSem == nil {
+		return func() {}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		s.metrics.ObserveAssetSearchGate(0, false, errors.Is(err, context.DeadlineExceeded))
+		return nil, err
+	}
+	select {
+	case s.searchSem <- struct{}{}:
+		s.metrics.ObserveAssetSearchGate(0, false, false)
+		return func() { <-s.searchSem }, nil
+	default:
+	}
+	started := time.Now()
+	select {
+	case s.searchSem <- struct{}{}:
+		s.metrics.ObserveAssetSearchGate(time.Since(started), true, false)
+		return func() { <-s.searchSem }, nil
+	case <-ctx.Done():
+		err := ctx.Err()
+		s.metrics.ObserveAssetSearchGate(time.Since(started), true, errors.Is(err, context.DeadlineExceeded))
+		return nil, err
+	}
 }
 
 func (s *Store) Close() { s.pool.Close() }
 
 func (s *Store) List(ctx context.Context, assetType string, filter ListFilter) ([]Record, error) {
+	isSearch := strings.TrimSpace(filter.Search) != ""
 	operation := "asset_list"
-	if filter.Search != "" {
+	if isSearch {
 		operation = "asset_search"
 	} else if filter.Offset >= 1000 {
 		operation = "asset_deep"
@@ -104,13 +187,25 @@ func (s *Store) List(ctx context.Context, assetType string, filter ListFilter) (
 		maxLimit = 5000
 	}
 	if filter.Limit < 1 || filter.Limit > maxLimit {
-		filter.Limit = 20
+		filter.Limit = defaultListLimit
 	}
 	if filter.Offset < 0 {
 		filter.Offset = 0
 	}
 	if !hasAssetScope(filter) {
 		return []Record{}, nil
+	}
+	if isSearch {
+		if s.searchTimeout > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, s.searchTimeout)
+			defer cancel()
+		}
+		release, err := s.acquireSearchSlot(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 	}
 	where, arguments := assetFilterSQL(schema, filter, 0)
 	addArgument := func(value any) string {
@@ -132,30 +227,48 @@ func (s *Store) List(ctx context.Context, assetType string, filter ListFilter) (
 	}
 	limitPlaceholder := addArgument(filter.Limit)
 	offsetPlaceholder := addArgument(filter.Offset)
-	// Materialize only page keys before reading/encoding the full business row.
-	// Otherwise PostgreSQL can evaluate to_jsonb(t) for every matching row before
-	// sorting or discarding OFFSET rows. Both reads share one statement snapshot.
-	query := fmt.Sprintf(`
-		WITH page AS MATERIALIZED (
+	page := func(where string) string {
+		return fmt.Sprintf(`
 			SELECT t.id, t.%s AS sort_key
 			FROM asset.%s AS t
 			WHERE %s
 			ORDER BY t.%s %s, t.id ASC
 			LIMIT %s OFFSET %s
-		)
-		SELECT to_jsonb(t)
+		`, quoteIdentifier(sortField), quoteIdentifier(schema.Table), where, quoteIdentifier(sortField), direction, limitPlaceholder, offsetPlaceholder)
+	}
+	// Materialize only page keys before reading/encoding the full business row.
+	// Otherwise PostgreSQL can evaluate to_jsonb(t) for every matching row before
+	// sorting or discarding OFFSET rows. Both reads share one statement snapshot.
+	boundedSearch := usesBoundedResponsibleSearch(assetType, filter)
+	var pageCTEs, selectColumns string
+	if boundedSearch {
+		pageCTEs = boundedResponsibleSearchCTEs(schema, filter, limitPlaceholder, offsetPlaceholder,
+			page("(SELECT saturated FROM probe) AND "+where))
+		selectColumns = "to_jsonb(t), (SELECT saturated FROM probe)"
+	} else {
+		pageCTEs = "page AS MATERIALIZED (" + page(where) + ")"
+		selectColumns = "to_jsonb(t)"
+	}
+	query := fmt.Sprintf(`
+		WITH %s
+		SELECT %s
 		FROM page AS p JOIN asset.%s AS t ON t.id = p.id
 		ORDER BY p.sort_key %s, p.id ASC
-	`, quoteIdentifier(sortField), quoteIdentifier(schema.Table), where, quoteIdentifier(sortField), direction, limitPlaceholder, offsetPlaceholder, quoteIdentifier(schema.Table), direction)
+	`, pageCTEs, selectColumns, quoteIdentifier(schema.Table), direction)
 	rows, err := s.pool.Query(ctx, query, arguments...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var records []Record
+	var saturated bool
 	for rows.Next() {
 		var value []byte
-		if err := rows.Scan(&value); err != nil {
+		if boundedSearch {
+			if err := rows.Scan(&value, &saturated); err != nil {
+				return nil, err
+			}
+		} else if err := rows.Scan(&value); err != nil {
 			return nil, err
 		}
 		record, err := decodeRecord(schema, value)
@@ -164,10 +277,17 @@ func (s *Store) List(ctx context.Context, assetType string, filter ListFilter) (
 		}
 		records = append(records, record)
 	}
-	return records, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if boundedSearch {
+		s.metrics.ObserveAssetSearchProbe(searchScopeLabel(filter), saturated)
+	}
+	return records, nil
 }
 
 func (s *Store) Get(ctx context.Context, assetType, id string, includeDeleted bool) (Record, error) {
+	ctx = servicekit.WithDatabaseOperation(ctx, "asset_detail")
 	schema, ok := assetschema.Types[assetType]
 	if !ok {
 		return Record{}, ErrUnknownType
@@ -178,6 +298,7 @@ func (s *Store) Get(ctx context.Context, assetType, id string, includeDeleted bo
 func (s *Store) Create(
 	ctx context.Context, assetType, ownerID, departmentID, changedBy string, fields map[string]any,
 ) (Record, error) {
+	ctx = servicekit.WithDatabaseOperation(ctx, "asset_create")
 	schema, ok := assetschema.Types[assetType]
 	if !ok {
 		return Record{}, ErrUnknownType
@@ -203,12 +324,13 @@ func (s *Store) Create(
 	for index := range placeholders {
 		placeholders[index] = fmt.Sprintf("$%d", index+1)
 	}
-	query := fmt.Sprintf("INSERT INTO asset.%s (%s) VALUES (%s)",
+	query := fmt.Sprintf("INSERT INTO asset.%s AS t (%s) VALUES (%s) RETURNING to_jsonb(t)",
 		quoteIdentifier(schema.Table), strings.Join(names, ", "), strings.Join(placeholders, ", "))
-	if _, err := tx.Exec(ctx, query, values...); err != nil {
+	var raw []byte
+	if err := tx.QueryRow(ctx, query, values...).Scan(&raw); err != nil {
 		return Record{}, err
 	}
-	record, err := getRecord(ctx, tx, schema, id, true, false)
+	record, err := decodeRecord(schema, raw)
 	if err != nil {
 		return Record{}, err
 	}
@@ -224,6 +346,7 @@ func (s *Store) Create(
 func (s *Store) Update(
 	ctx context.Context, assetType, id string, expectedVersion int64, changedBy string, fields map[string]any,
 ) (Record, error) {
+	ctx = servicekit.WithDatabaseOperation(ctx, "asset_update")
 	schema, ok := assetschema.Types[assetType]
 	if !ok {
 		return Record{}, ErrUnknownType
@@ -237,6 +360,42 @@ func (s *Store) Update(
 	if err != nil {
 		return Record{}, err
 	}
+	return updateInTx(ctx, tx, schema, id, expectedVersion, changedBy, current, fields)
+}
+
+func (s *Store) UpdateAuthorized(
+	ctx context.Context, assetType, id string, expectedVersion int64, changedBy string, filter ListFilter, patch map[string]any,
+) (Record, error) {
+	ctx = servicekit.WithDatabaseOperation(ctx, "asset_update")
+	schema, ok := assetschema.Types[assetType]
+	if !ok {
+		return Record{}, ErrUnknownType
+	}
+	if !hasAssetScope(filter) {
+		return Record{}, ErrNotFound
+	}
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return Record{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	current, err := getRecord(ctx, tx, schema, id, false, true)
+	if err != nil {
+		return Record{}, err
+	}
+	if !matchesScope(current, filter) {
+		return Record{}, ErrNotFound
+	}
+	fields, err := ValidateUpdate(assetType, current.Fields, patch)
+	if err != nil {
+		return Record{}, err
+	}
+	return updateInTx(ctx, tx, schema, id, expectedVersion, changedBy, current, fields)
+}
+
+func updateInTx(
+	ctx context.Context, tx pgx.Tx, schema assetschema.Schema, id string, expectedVersion int64, changedBy string, current Record, fields map[string]any,
+) (Record, error) {
 	if current.Version != expectedVersion {
 		return Record{}, ErrConflict
 	}
@@ -257,17 +416,17 @@ func (s *Store) Update(
 	sets = append(sets, "version = version + 1", "updated_at = now()")
 	arguments = append(arguments, id, expectedVersion)
 	query := fmt.Sprintf(`
-		UPDATE asset.%s SET %s
-		WHERE id = $%d AND version = $%d AND deleted_at IS NULL
+		UPDATE asset.%s AS t SET %s
+		WHERE t.id = $%d AND t.version = $%d AND t.deleted_at IS NULL
+		RETURNING to_jsonb(t)
 	`, quoteIdentifier(schema.Table), strings.Join(sets, ", "), len(arguments)-1, len(arguments))
-	tag, err := tx.Exec(ctx, query, arguments...)
-	if err != nil {
+	var raw []byte
+	if err := tx.QueryRow(ctx, query, arguments...).Scan(&raw); errors.Is(err, pgx.ErrNoRows) {
+		return Record{}, ErrConflict
+	} else if err != nil {
 		return Record{}, err
 	}
-	if tag.RowsAffected() != 1 {
-		return Record{}, ErrConflict
-	}
-	record, err := getRecord(ctx, tx, schema, id, false, false)
+	record, err := decodeRecord(schema, raw)
 	if err != nil {
 		return Record{}, err
 	}
@@ -293,6 +452,7 @@ func (s *Store) Restore(
 }
 
 func (s *Store) ListVersions(ctx context.Context, assetType, id string) ([]Version, error) {
+	ctx = servicekit.WithDatabaseOperation(ctx, "asset_versions")
 	if _, ok := assetschema.Types[assetType]; !ok {
 		return nil, ErrUnknownType
 	}
@@ -317,9 +477,74 @@ func (s *Store) ListVersions(ctx context.Context, assetType, id string) ([]Versi
 	return versions, rows.Err()
 }
 
+func (s *Store) ListAuthorizedVersions(ctx context.Context, assetType, id string, filter ListFilter) ([]Version, error) {
+	ctx = servicekit.WithDatabaseOperation(ctx, "asset_versions")
+	schema, ok := assetschema.Types[assetType]
+	if !ok {
+		return nil, ErrUnknownType
+	}
+	if !hasAssetScope(filter) {
+		return nil, ErrNotFound
+	}
+	scopeFilter := filter
+	scopeFilter.IncludeDeleted = true
+	scopeFilter.Search = ""
+	scopeWhere, args := assetFilterSQL(schema, scopeFilter, 1)
+	args = append([]any{id}, args...)
+	args = append(args, assetType)
+	assetTypePlaceholder := fmt.Sprintf("$%d", len(args))
+	query := fmt.Sprintf(`
+		WITH authorized AS (
+			SELECT 1
+			FROM asset.%s AS t
+			WHERE t.id = $1 AND %s
+		)
+		SELECT v.version, v.action, v.changed_by, v.snapshot, v.created_at
+		FROM authorized
+		LEFT JOIN asset.asset_versions AS v
+		  ON v.asset_type = %s AND v.asset_id = $1
+		ORDER BY v.version DESC
+	`, quoteIdentifier(schema.Table), scopeWhere, assetTypePlaceholder)
+	rows, err := s.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var versions []Version
+	found := false
+	for rows.Next() {
+		found = true
+		var versionNumber *int64
+		var action, changedBy *string
+		var snapshot json.RawMessage
+		var createdAt *time.Time
+		if err := rows.Scan(&versionNumber, &action, &changedBy, &snapshot, &createdAt); err != nil {
+			return nil, err
+		}
+		if versionNumber == nil || action == nil || changedBy == nil || createdAt == nil {
+			continue
+		}
+		versions = append(versions, Version{
+			Version:   *versionNumber,
+			Action:    *action,
+			ChangedBy: *changedBy,
+			Snapshot:  snapshot,
+			CreatedAt: *createdAt,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, ErrNotFound
+	}
+	return versions, nil
+}
+
 func (s *Store) changeDeletedState(
 	ctx context.Context, assetType, id string, expectedVersion int64, changedBy string, deleted bool,
 ) (Record, error) {
+	ctx = servicekit.WithDatabaseOperation(ctx, "asset_delete")
 	schema, ok := assetschema.Types[assetType]
 	if !ok {
 		return Record{}, ErrUnknownType
@@ -343,18 +568,18 @@ func (s *Store) changeDeletedState(
 		action = "delete"
 	}
 	query := fmt.Sprintf(`
-		UPDATE asset.%s
+		UPDATE asset.%s AS t
 		SET deleted_at = %s, version = version + 1, updated_at = now()
-		WHERE id = $1 AND version = $2
+		WHERE t.id = $1 AND t.version = $2
+		RETURNING to_jsonb(t)
 	`, quoteIdentifier(schema.Table), deletedExpression)
-	tag, err := tx.Exec(ctx, query, id, expectedVersion)
-	if err != nil {
+	var raw []byte
+	if err := tx.QueryRow(ctx, query, id, expectedVersion).Scan(&raw); errors.Is(err, pgx.ErrNoRows) {
+		return Record{}, ErrConflict
+	} else if err != nil {
 		return Record{}, err
 	}
-	if tag.RowsAffected() != 1 {
-		return Record{}, ErrConflict
-	}
-	record, err := getRecord(ctx, tx, schema, id, true, false)
+	record, err := decodeRecord(schema, raw)
 	if err != nil {
 		return Record{}, err
 	}

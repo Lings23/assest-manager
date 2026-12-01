@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func isolatedMetrics(t *testing.T) *Metrics {
@@ -137,6 +138,34 @@ func TestDiagnosticsRejectPublicListeners(t *testing.T) {
 	for _, address := range []string{"127.0.0.1:6060", "[::1]:6060"} {
 		if err := validatePprofAddress(address); err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestAssetSearchMetricsAreBounded(t *testing.T) {
+	m := isolatedMetrics(t)
+	m.ObserveAssetSearchGate(0, false, false)
+	m.ObserveAssetSearchGate(15*time.Millisecond, true, false)
+	m.ObserveAssetSearchGate(50*time.Millisecond, true, true)
+	m.ObserveAssetSearchProbe("descendants", false)
+	m.ObserveAssetSearchProbe("global", true)
+	m.ObserveAssetSearchProbe("secret-uuid-should-collapse", false)
+	var output strings.Builder
+	m.write(&output)
+	text := output.String()
+	if strings.Contains(text, "secret-uuid") {
+		t.Fatalf("unbounded scope label leaked: %s", text)
+	}
+	for _, wanted := range []string{
+		`service_asset_search_gate_wait_seconds_count{service="` + t.Name() + `"} 3`,
+		`service_asset_search_gate_waits_total{service="` + t.Name() + `"} 2`,
+		`service_asset_search_gate_timeouts_total{service="` + t.Name() + `"} 1`,
+		`service_asset_search_probes_total{service="` + t.Name() + `",scope="descendants",outcome="narrow"} 1`,
+		`service_asset_search_probes_total{service="` + t.Name() + `",scope="global",outcome="saturated"} 1`,
+		`service_asset_search_probes_total{service="` + t.Name() + `",scope="other",outcome="narrow"} 1`,
+	} {
+		if !strings.Contains(text, wanted) {
+			t.Fatalf("missing metric %q in:\n%s", wanted, text)
 		}
 	}
 }

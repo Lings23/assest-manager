@@ -7,9 +7,13 @@ import (
 	"asset-platform/internal/asset"
 )
 
+type importTaskRow struct {
+	Number int
+	asset.ImportRow
+}
+
 // importBatcher uses the same request type and encoder as HTTPAssetClient.
-// It partitions before each durable progress commit, preserving CSV row keys
-// and the exact range committed after every real asset-service transaction.
+// It partitions registered rows without changing their persisted keys.
 type importBatcher struct {
 	template      asset.ImportBatchRequest
 	limits        asset.BatchLimits
@@ -29,26 +33,26 @@ func newImportBatcher(task Task, limits asset.BatchLimits) (*importBatcher, erro
 	return &importBatcher{template: template, limits: limits, envelopeBytes: int64(len(encoded)), targetBytes: limits.MaxBodyBytes * 95 / 100}, nil
 }
 
-func (b *importBatcher) next(all []map[string]any, start int) ([]asset.ImportRow, int, int64, error) {
+func (b *importBatcher) next(all []importTaskRow, start int) ([]asset.ImportRow, int, int64, error) {
 	rows := make([]asset.ImportRow, 0, min(b.limits.MaxRows, len(all)-start))
 	size := b.envelopeBytes
 	for end := start; end < len(all) && len(rows) < b.limits.MaxRows; end++ {
-		row := asset.ImportRow{Key: fmt.Sprintf("%s:%d", b.template.TaskID, end+2), Fields: all[end]}
-		encoded, err := json.Marshal(row)
+		row := all[end]
+		encoded, err := json.Marshal(row.ImportRow)
 		if err != nil {
-			return nil, start, 0, PermanentFailure(fmt.Errorf("encode CSV row %d: %w", end+2, err))
+			return nil, start, 0, PermanentFailure(fmt.Errorf("encode CSV row %d: %w", row.Number, err))
 		}
 		nextSize := size + int64(len(encoded))
 		if len(rows) > 0 {
 			nextSize++
 		} // delimiter between encoded rows
 		if len(rows) == 0 && nextSize > b.limits.MaxBodyBytes {
-			return nil, start, 0, PermanentFailure(fmt.Errorf("CSV row %d serializes to %d bytes, exceeding asset batch limit %d bytes", end+2, nextSize, b.limits.MaxBodyBytes))
+			return nil, start, 0, PermanentFailure(fmt.Errorf("CSV row %d serializes to %d bytes, exceeding asset batch limit %d bytes", row.Number, nextSize, b.limits.MaxBodyBytes))
 		}
 		if len(rows) > 0 && nextSize > b.targetBytes {
 			break
 		}
-		rows = append(rows, row)
+		rows = append(rows, row.ImportRow)
 		size = nextSize
 		// A single legal near-limit row may exceed the normal safety target.
 		// Reject only the actual hard limit, never a valid row in this margin.

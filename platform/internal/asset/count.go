@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"asset-platform/internal/assetschema"
+	"asset-platform/internal/servicekit"
 )
 
 type Count struct {
@@ -34,25 +35,19 @@ func assetFilterSQL(schema assetschema.Schema, filter ListFilter, offset int) (s
 		switch {
 		case filter.OwnerID != "":
 			conditions = append(conditions, "t.owner_id = "+add(filter.OwnerID))
-		case len(filter.DepartmentIDs) > 0:
+		case len(filter.DepartmentIDs) == 1:
+			conditions = append(conditions, "t.department_id = "+add(filter.DepartmentIDs[0]))
+		case len(filter.DepartmentIDs) > 1:
 			conditions = append(conditions, "t.department_id = ANY("+add(filter.DepartmentIDs)+")")
 		default:
 			conditions = append(conditions, "FALSE")
 		}
 	}
 	if search := strings.TrimSpace(filter.Search); search != "" {
-		var searchable []string
-		for _, field := range schema.Fields {
-			if field.Searchable {
-				searchable = append(searchable, fmt.Sprintf("t.%s::text ILIKE %%s", quoteIdentifier(field.Name)))
-			}
-		}
-		if len(searchable) > 0 {
-			placeholder := add("%" + search + "%")
-			for i := range searchable {
-				searchable[i] = fmt.Sprintf(searchable[i], placeholder)
-			}
-			conditions = append(conditions, "("+strings.Join(searchable, " OR ")+")")
+		placeholder := fmt.Sprintf("$%d", offset+len(args)+1)
+		if predicates := assetSearchPredicates(schema, placeholder); len(predicates) > 0 {
+			args = append(args, "%"+search+"%")
+			conditions = append(conditions, "("+strings.Join(predicates, " OR ")+")")
 		}
 	}
 	if len(conditions) == 0 {
@@ -61,7 +56,18 @@ func assetFilterSQL(schema assetschema.Schema, filter ListFilter, offset int) (s
 	return strings.Join(conditions, " AND "), args
 }
 
+func assetSearchPredicates(schema assetschema.Schema, placeholder string) []string {
+	var predicates []string
+	for _, field := range schema.Fields {
+		if field.Searchable {
+			predicates = append(predicates, fmt.Sprintf("t.%s::text ILIKE %s", quoteIdentifier(field.Name), placeholder))
+		}
+	}
+	return predicates
+}
+
 func (s *Store) Count(ctx context.Context, assetType string, filter ListFilter) (int64, error) {
+	ctx = servicekit.WithDatabaseOperation(ctx, "asset_count")
 	schema, ok := assetschema.Types[assetType]
 	if !ok {
 		return 0, ErrUnknownType
@@ -75,6 +81,7 @@ func (s *Store) Count(ctx context.Context, assetType string, filter ListFilter) 
 // Counts uses one HTTP call and one PostgreSQL statement/snapshot for all types.
 // No business fields or sensitive values leave the asset service.
 func (s *Store) Counts(ctx context.Context, filter ListFilter) ([]Count, error) {
+	ctx = servicekit.WithDatabaseOperation(ctx, "asset_count")
 	types := make([]string, 0, len(assetschema.Types))
 	for name := range assetschema.Types {
 		types = append(types, name)

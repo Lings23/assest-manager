@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"asset-platform/internal/assetschema"
+	"asset-platform/internal/servicekit"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -20,6 +21,7 @@ type normalizedImportRow struct {
 // atomic reservation of the persisted row keys makes concurrent replay safe;
 // reservations, assets and version snapshots are committed together.
 func (s *Store) CreateBatchFast(ctx context.Context, taskID, assetType, ownerID, departmentID string, rows []ImportRow) (BatchResult, error) {
+	ctx = servicekit.WithDatabaseOperation(ctx, "asset_batch")
 	schema, ok := assetschema.Types[assetType]
 	if !ok {
 		return BatchResult{}, ErrUnknownType

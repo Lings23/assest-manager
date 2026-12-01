@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"asset-platform/internal/assetschema"
+	"asset-platform/internal/servicekit"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -42,6 +43,7 @@ type BatchResult struct {
 // reserved in the same transaction as the asset and version row, so a retry
 // cannot create a duplicate or leave a key without its asset.
 func (s *Store) CreateBatch(ctx context.Context, taskID, assetType, ownerID, departmentID string, rows []ImportRow) (BatchResult, error) {
+	ctx = servicekit.WithDatabaseOperation(ctx, "asset_batch")
 	schema, ok := assetschema.Types[assetType]
 	if !ok {
 		return BatchResult{}, ErrUnknownType

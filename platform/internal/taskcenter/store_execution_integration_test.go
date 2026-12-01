@@ -112,7 +112,7 @@ func TestPostgresAtomicClaimAndOldExecutionFencing(t *testing.T) {
 		"rows": func() error {
 			return s.RecordImportRows(t.Context(), first, []map[string]any{{"department_name": "old"}})
 		},
-		"progress": func() error { return s.MarkRowsCommitted(t.Context(), first, 2, 2) },
+		"progress": func() error { return s.MarkRowsCommitted(t.Context(), first, []int{2}) },
 		"complete": func() error {
 			return s.Complete(t.Context(), "test", uuid(), first, map[string]any{"object_key": "old"})
 		},
@@ -166,12 +166,36 @@ func TestPostgresPreflightIsolationAndCommittedRowsReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows := []map[string]any{{"department_name": "a"}, {"department_name": "b"}}
+	assertProgress := func(wantTotal, wantCommitted, wantProgress int) {
+		t.Helper()
+		var total, committed, progress int
+		if err := s.pool.QueryRow(t.Context(), `SELECT import_total_rows,import_committed_rows,progress FROM task_report.tasks WHERE id=$1`, task.ID).Scan(&total, &committed, &progress); err != nil {
+			t.Fatal(err)
+		}
+		if total != wantTotal || committed != wantCommitted || progress != wantProgress {
+			t.Fatalf("total/committed/progress=%d/%d/%d, want %d/%d/%d", total, committed, progress, wantTotal, wantCommitted, wantProgress)
+		}
+	}
 	if err = s.RecordImportRows(t.Context(), first, rows); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.MarkRowsCommitted(t.Context(), first, 2, 2); err != nil {
+	assertProgress(2, 0, 1)
+	if err = s.MarkRowsCommitted(t.Context(), first, []int{2}); err != nil {
 		t.Fatal(err)
 	}
+	assertProgress(2, 1, 50)
+	// Simulate a partial import written before the counter columns existed.
+	if _, err = s.pool.Exec(t.Context(), `UPDATE task_report.tasks SET import_total_rows=0,import_committed_rows=0,import_rows_registered=false WHERE id=$1`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	migration, err := migrations.ReadFile("migrations/005_import_checkpoint.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.pool.Exec(t.Context(), string(migration)); err != nil {
+		t.Fatal(err)
+	}
+	assertProgress(2, 1, 50)
 	expireExecution(t, s, first)
 	if err = s.RecoverExpiredTask(t.Context(), task.ID, 1); err != nil {
 		t.Fatal(err)
@@ -181,15 +205,25 @@ func TestPostgresPreflightIsolationAndCommittedRowsReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.RecordImportRows(t.Context(), second, rows); err != nil {
+	if total, registered, err := s.ImportRegistration(t.Context(), second); err != nil || !registered || total != 2 {
+		t.Fatalf("migrated registration=%d/%t err=%v", total, registered, err)
+	}
+	if pending, err := s.PendingImportRows(t.Context(), second, 1, 1); err != nil || len(pending) != 1 || pending[0].Number != 3 || pending[0].Fields["department_name"] != "b" {
+		t.Fatalf("migrated pending rows=%+v err=%v", pending, err)
+	}
+	assertProgress(2, 1, 1)
+	if err = s.MarkRowsCommitted(t.Context(), second, []int{2}); err != nil {
 		t.Fatal(err)
 	}
-	if count, err := s.CommittedRows(t.Context(), second); err != nil || count != 1 {
-		t.Fatalf("preserved committed=%d err=%v", count, err)
-	}
-	if err = s.MarkRowsCommitted(t.Context(), second, 2, 3); err != nil {
+	assertProgress(2, 1, 50)
+	if err = s.MarkRowsCommitted(t.Context(), second, []int{2, 3}); err != nil {
 		t.Fatal(err)
 	}
+	assertProgress(2, 2, 99)
+	if err = s.MarkRowsCommitted(t.Context(), second, []int{2, 3}); err != nil {
+		t.Fatal(err)
+	}
+	assertProgress(2, 2, 99)
 	if count, err := s.CommittedRows(t.Context(), second); err != nil || count != 2 {
 		t.Fatalf("committed=%d err=%v", count, err)
 	}

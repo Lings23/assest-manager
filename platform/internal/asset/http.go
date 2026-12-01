@@ -208,6 +208,14 @@ func (h *HTTPHandler) writeError(w http.ResponseWriter, r *http.Request, err err
 	case errors.Is(err, ErrConflict):
 		servicekit.WriteError(w, r, http.StatusConflict, "VERSION_CONFLICT", "asset version has changed")
 	default:
+		if logger := servicekit.Logger(r.Context()); logger != nil {
+			logger.Error("asset handler internal error",
+				"request_id", servicekit.RequestID(r.Context()),
+				"method", r.Method,
+				"path", r.URL.Path,
+				"error", err,
+			)
+		}
 		servicekit.WriteError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "internal server error")
 	}
 }

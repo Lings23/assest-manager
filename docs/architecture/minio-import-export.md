@@ -2,14 +2,14 @@
 
 ## 目标与边界
 
-任务中心使用 MinIO 保存批量任务的文件负载，PostgreSQL 只保存任务状态、授权快照和对象引用。当前外部契约继续接受 UTF-8 CSV 字符串，以兼容现有 Vue 与脚本；服务收到请求后立即把源文件写入 MinIO，不再把 CSV 原文写入任务 JSONB。
+任务中心使用 MinIO 保存源 CSV、预检错误报告和导出文件。PostgreSQL 保存任务状态、授权快照、对象引用和导入行级检查点。外部 API 接受 UTF-8 CSV 字符串，服务上传源文件后将对象引用和相关元数据保存到任务 JSONB。
 
 ## 对象模型
 
 | 前缀 | 内容 | Key 规则 | Content-Type |
 |---|---|---|---|
 | `imports/` | 导入 CSV 源文件 | `imports/{userId}/{idempotencyKeyHash16}/{contentSHA256}.csv` | `text/csv; charset=utf-8` |
-| `import-errors/` | 预检逐行错误 | `import-errors/{taskId}.jsonl` | `application/x-ndjson; charset=utf-8` |
+| `import-errors/` | 预检逐行错误 | `import-errors/{taskId}/{executionToken}.jsonl` | `application/x-ndjson; charset=utf-8` |
 | `exports/` | Worker 生成的导出文件 | `exports/{taskId}/{executionToken}.csv` | `text/csv; charset=utf-8` |
 
 源对象 Key 同时包含用户、幂等键摘要和内容摘要。同一请求重试得到同一 Key；并发使用同一幂等键但不同内容时，数据库唯一约束决定唯一任务，未被任务引用的竞争对象会立即删除。对象 Key 不包含用户提交的原始文件名，避免路径穿越与敏感信息泄露。
@@ -17,13 +17,12 @@
 ## 导入时序
 
 1. 任务服务完成 `asset:create` 授权，并校验目标部门属于 IAM 数据范围。
-2. 按用户、任务类型和幂等键查询已有任务；已存在则直接返回，不重复上传。
-3. CSV 写入 `imports/`，任务 `input` 只记录 `source_object_key`、大小和 Content-Type。
-4. 服务从 MinIO 流式读取源对象进行预检，任务进入 `awaiting_confirmation`。
-5. 错误明细编码为 JSONL 写入 `import-errors/`；任务结果只保留错误数量、对象 Key 和受保护下载地址，避免 JSONB 膨胀。有错误的任务不能确认。
-6. 用户确认时，任务调度代次和 Outbox 在同一 PostgreSQL 事务提交。独立 publisher 通过 AMQP Confirm + Return 判定可靠发布；worker 手动确认消息，先用条件更新获得带 token 的执行租约，再从 MinIO 读取源文件并按 500 行提交。
+2. 按用户、任务类型和幂等键查重。同键同请求返回已有任务，同键不同请求返回 `409`。
+3. 源 CSV 写入 `imports/`，任务 `input` 保存 `source_object_key`、大小和 Content-Type。任务和预检 Outbox 在同一事务写入 PostgreSQL。
+4. Worker 领取预检租约后从 MinIO 流式读取并校验源文件。如发现数据错误，会将 JSONL 报告写入 `import-errors/`，任务结果记录错误数、报告对象 Key 和下载地址。预检完成后进入 `awaiting_confirmation`，有数据错误的任务无法确认。
+5. 用户确认时，任务增加调度代次、重置执行次数，并与正式导入 Outbox 同事务提交。首次正式执行时 Worker 解析 CSV 并登记任务行。后续执行按行号分页读取 `committed_at` 为空的行，使用保存的行键和数据继续发送。
 
-预检阶段的调度代次为 0，恢复器不会将尚未确认的导入交给 worker。任务行 COPY 到 staging 后按唯一键合并，保留已提交的 `committed_at`；写任务行、更新进度与结束任务均在短事务内校验有效租约和执行 token。资产服务以 `(task_id,row_key)` 唯一键原子占位，资产、占位和版本一起提交，不持有 task advisory lock。任务结果的 `created/skipped` 表示本次执行，`committed` 表示任务累计完成行数。
+预检和正式导入使用各自的派发代次和执行租约。任务行检查点、已落库但未打标的行如何去重，以及故障实测见 [批量导入断点续跑](import-checkpoint-recovery.md)。
 
 Worker 对改造前已存在的任务保留兼容读取：没有 `source_object_key` 时才读取旧 `input.csv`。新任务不会再写入该字段。
 
@@ -40,7 +39,7 @@ Worker 对改造前已存在的任务保留兼容读取：没有 `source_object_
 - MinIO 上传失败：不创建任务。
 - PostgreSQL 明确确认任务未创建：删除本次上传对象；提交结果不确定且无法回读时保留对象，由生命周期兜底，避免误删已提交任务引用的文件。
 - 并发幂等竞争失败：仅当竞争对象不是胜出任务引用的对象时删除。
-- 预检读取或错误报告写入失败：任务进入 `failed`，调度代次保持 0，错误写入 `last_error`；源对象由生命周期清理，恢复器不会绕过用户确认执行导入。
+- 预检读取或错误报告写入失败时，Worker 写入 `last_error`，按错误类型和剩余次数重试预检或转入死信。正式导入仍由用户确认触发，源对象由生命周期清理。
 - Worker 暂时读取失败：校验执行权后，在同一事务安排下一代任务和延迟 Outbox；死信也经事务 Outbox 发布。事务提交后才 ACK 原消息。
 - Worker 宕机或失去执行权：取消新增副作用，由独立恢复循环将过期租约安排重试或死信；旧 token 不能续租或修改新执行的结果。
 

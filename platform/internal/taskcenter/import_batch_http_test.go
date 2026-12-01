@@ -2,6 +2,7 @@ package taskcenter
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -57,9 +58,10 @@ func TestImportBatcherMatchesActualHTTPBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	all := make([]map[string]any, 1000)
+	all := make([]importTaskRow, 1000)
+	fields := map[string]any{"department_name": "中文<&>", "department_code": "code", "remarks": strings.Repeat("<&>中文", 180)}
 	for i := range all {
-		all[i] = map[string]any{"department_name": "中文<&>", "department_code": "code", "remarks": strings.Repeat("<&>中文", 180)}
+		all[i] = importTaskRow{Number: i + 2, ImportRow: asset.ImportRow{Key: fmt.Sprintf("%s:%d", task.ID, i+2), Fields: fields}}
 	}
 	created := 0
 	for start := 0; start < len(all); {

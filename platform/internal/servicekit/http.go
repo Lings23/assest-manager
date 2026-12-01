@@ -16,7 +16,10 @@ import (
 
 type contextKey string
 
-const requestIDKey contextKey = "request_id"
+const (
+	requestIDKey contextKey = "request_id"
+	loggerKey    contextKey = "logger"
+)
 
 // ErrorResponse is the public error envelope used by all new APIs.
 type ErrorResponse struct {
@@ -126,6 +129,11 @@ func RequestID(ctx context.Context) string {
 	return value
 }
 
+func Logger(ctx context.Context) *slog.Logger {
+	logger, _ := ctx.Value(loggerKey).(*slog.Logger)
+	return logger
+}
+
 func requestIDMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestID := strings.TrimSpace(r.Header.Get("X-Request-ID"))
@@ -217,6 +225,9 @@ func (w *responseRecorder) WriteHeader(status int) {
 func loggingMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
+		if logger != nil {
+			r = r.WithContext(context.WithValue(r.Context(), loggerKey, logger))
+		}
 		recorder := &responseRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(recorder, r)
 		logger.Info("http request", "request_id", RequestID(r.Context()), "method", r.Method,
